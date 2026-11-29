@@ -1,5 +1,3 @@
-use std::fs;
-
 use enum_map::{enum_map, EnumMap};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -15,18 +13,6 @@ pub mod train;
 pub struct Agent {
     pub weights: Weights,
     pub id: Uuid,
-}
-
-impl Agent {
-    pub fn from_weights_file() -> Self {
-        let file = fs::read("weights/weights.bin").unwrap();
-        let weights: Weights = postcard::from_bytes(&file).unwrap();
-
-        Self {
-            id: Uuid::new_v4(),
-            weights,
-        }
-    }
 }
 
 impl Clone for Agent {
