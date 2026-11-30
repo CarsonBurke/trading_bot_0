@@ -16,8 +16,19 @@
 
 #include "kernels.h"
 
+#ifdef __HIP_PLATFORM_AMD__
+#include <hip/hip_bf16.h>
+#include <hip/hip_runtime.h>
+using __nv_bfloat16 = __hip_bfloat16;
+using cudaStream_t = hipStream_t;
+#define cudaSuccess hipSuccess
+#define cudaErrorInvalidValue hipErrorInvalidValue
+#define cudaGetLastError hipGetLastError
+#define __shfl_xor_sync(mask, val, offset) __shfl_xor((val), (offset))
+#else
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#endif
 
 namespace {
 

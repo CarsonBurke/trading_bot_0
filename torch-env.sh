@@ -2,12 +2,27 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-venv="${FA4_VENV:-$repo_root/.venv-fa4}"
+
+# Auto-select the matching GPU venv: explicit override > CUDA (.venv-fa4) on NVIDIA > ROCm (.venv-gpu) on AMD.
+if [[ -n "${FA4_VENV:-}" ]]; then
+    venv="$FA4_VENV"
+elif [[ -n "${GPU_VENV:-}" ]]; then
+    venv="$GPU_VENV"
+elif command -v nvidia-smi >/dev/null 2>&1 && [[ -x "$repo_root/.venv-fa4/bin/python" ]]; then
+    venv="$repo_root/.venv-fa4"
+elif [[ -x "$repo_root/.venv-gpu/bin/python" ]]; then
+    venv="$repo_root/.venv-gpu"
+elif [[ -x "$repo_root/.venv-fa4/bin/python" ]]; then
+    venv="$repo_root/.venv-fa4"
+else
+    venv="$repo_root/.venv-gpu"
+fi
+
 expected_torch="$(tr -d '[:space:]' < "$repo_root/.pytorch-version")"
 
 fail() {
     echo "PyTorch toolchain error: $*" >&2
-    echo "Run $repo_root/setup-fa4.sh, then invoke Cargo through $repo_root/torch-env.sh." >&2
+    echo "Run $repo_root/setup-fa4.sh (NVIDIA CUDA) or set up .venv-gpu (AMD ROCm), then invoke Cargo through $repo_root/torch-env.sh." >&2
     exit 1
 }
 
@@ -26,18 +41,44 @@ except Exception as error:
     raise SystemExit(f"could not import torch: {error}")
 
 expected = sys.argv[1]
-if torch.__version__ != expected:
-    raise SystemExit(f"expected torch {expected}, found {torch.__version__}")
-if torch.version.cuda != "13.0":
-    raise SystemExit(f"expected CUDA build 13.0, found {torch.version.cuda}")
+is_rocm = bool(torch.version.hip)
+is_cuda = bool(torch.version.cuda) and not is_rocm
+
+if is_cuda:
+    if torch.__version__ != expected:
+        raise SystemExit(f"expected CUDA torch {expected}, found {torch.__version__}")
+    if torch.version.cuda != "13.0":
+        raise SystemExit(f"expected CUDA build 13.0, found {torch.version.cuda}")
+    backend = "cuda"
+elif is_rocm:
+    backend = "rocm"
+else:
+    raise SystemExit(f"CPU-only PyTorch build is forbidden: {torch.__version__}")
+
 torch_root = pathlib.Path(torch.__file__).resolve().parent
 torch_lib = (torch_root / "lib").resolve()
 for library in ("libtorch.so", "libtorch_cpu.so", "libc10.so"):
     if not (torch_lib / library).is_file():
         raise SystemExit(f"missing {torch_lib / library}")
-print(site.getsitepackages()[0])
+
+sp = pathlib.Path(site.getsitepackages()[0]).resolve()
+extra_libs = []
+import sysconfig
+py_libdir = sysconfig.get_config_var("LIBDIR")
+if py_libdir and pathlib.Path(py_libdir).is_dir():
+    extra_libs.append(str(pathlib.Path(py_libdir).resolve()))
+if is_rocm:
+    for sub in ("_rocm_sdk_core/lib", "_rocm_sdk_libraries/lib"):
+        p = sp / sub
+        if p.is_dir():
+            extra_libs.append(str(p))
+
+print(sp)
 print(torch_lib)
 print(int(torch._C._GLIBCXX_USE_CXX11_ABI))
+print(backend)
+print(torch.__version__)
+print(":".join(extra_libs))
 PY
 )"; then
     fail "$toolchain"
@@ -46,7 +87,10 @@ fi
 site_packages="$(sed -n '1p' <<<"$toolchain")"
 torch_lib="$(sed -n '2p' <<<"$toolchain")"
 cxx11_abi="$(sed -n '3p' <<<"$toolchain")"
-[[ -n "$site_packages" && -n "$torch_lib" && -n "$cxx11_abi" ]] \
+gpu_backend="$(sed -n '4p' <<<"$toolchain")"
+torch_ver="$(sed -n '5p' <<<"$toolchain")"
+extra_libs="$(sed -n '6p' <<<"$toolchain")"
+[[ -n "$site_packages" && -n "$torch_lib" && -n "$cxx11_abi" && -n "$gpu_backend" ]] \
     || fail "validator returned incomplete environment details"
 
 unset LIBTORCH LIBTORCH_BYPASS_VERSION_CHECK LIBTORCH_INCLUDE LIBTORCH_LIB
@@ -56,23 +100,53 @@ export PATH="$venv/bin:$PATH"
 export PYO3_PYTHON="$python"
 export PYTHONPATH="$site_packages${PYTHONPATH:+:$PYTHONPATH}"
 export LIBTORCH_USE_PYTORCH=1
-export LD_LIBRARY_PATH="$torch_lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-# Some hosts provide a different libtorch in /usr/lib. pyo3 also adds that
-# directory for libpython, so make the supported wheel the first native link
-# search path as well as the first runtime search path.
-export RUSTFLAGS="-Lnative=$torch_lib${RUSTFLAGS:+ $RUSTFLAGS}"
-export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+export TB0_GPU_BACKEND="$gpu_backend"
+
+native_libs="$torch_lib${extra_libs:+:$extra_libs}"
+export LD_LIBRARY_PATH="$native_libs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Make the supported wheel's native libs first in link & runtime search paths.
+rust_l_flags="-Lnative=$torch_lib"
+if [[ -n "$extra_libs" ]]; then
+    IFS=':' read -r -a extra_arr <<<"$extra_libs"
+    for dir in "${extra_arr[@]}"; do
+        rust_l_flags="$rust_l_flags -Lnative=$dir"
+    done
+fi
+export RUSTFLAGS="$rust_l_flags${RUSTFLAGS:+ $RUSTFLAGS}"
+
+if [[ -z "${OPENSSL_INCLUDE_DIR:-}" && -d /usr/include/openssl-3 && -d /usr/lib/openssl-3 ]]; then
+    export OPENSSL_INCLUDE_DIR=/usr/include/openssl-3
+    export OPENSSL_LIB_DIR=/usr/lib/openssl-3
+fi
+
+if [[ "$gpu_backend" == "rocm" ]]; then
+    # Target the discrete Radeon GPU (R9700 / gfx1201) and enable maximum ROCm performance knobs.
+    export HIP_VISIBLE_DEVICES="${HIP_VISIBLE_DEVICES:-0}"
+    export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL="${TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL:-1}"
+    export TORCH_BLAS_PREFER_HIPBLASLT="${TORCH_BLAS_PREFER_HIPBLASLT:-1}"
+    export GPU_MAX_HW_QUEUES="${GPU_MAX_HW_QUEUES:-8}"
+    export PYTORCH_HIP_ALLOC_CONF="${PYTORCH_HIP_ALLOC_CONF:-expandable_segments:False}"
+    export PYTORCH_TUNABLEOP_FILENAME="${PYTORCH_TUNABLEOP_FILENAME:-$repo_root/.cache/tunableop_results.csv}"
+    export PYTORCH_TUNABLEOP_MAX_TUNING_DURATION_MS="${PYTORCH_TUNABLEOP_MAX_TUNING_DURATION_MS:-8}"
+    export PYTORCH_TUNABLEOP_MAX_TUNING_ITERATIONS="${PYTORCH_TUNABLEOP_MAX_TUNING_ITERATIONS:-5}"
+    if [[ -f "$repo_root/.cache/tunableop_results0.csv" ]]; then
+        export PYTORCH_TUNABLEOP_ENABLED="${PYTORCH_TUNABLEOP_ENABLED:-1}"
+        export PYTORCH_TUNABLEOP_TUNING="${PYTORCH_TUNABLEOP_TUNING:-0}"
+    else
+        export PYTORCH_TUNABLEOP_ENABLED="${PYTORCH_TUNABLEOP_ENABLED:-0}"
+    fi
+    mkdir -p "$repo_root/.cache"
+else
+    export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
+fi
 
 case "${1:-check}" in
     check)
-        echo "PyTorch toolchain ready: torch=$expected_torch lib=$torch_lib cxx11_abi=$cxx11_abi"
+        echo "PyTorch toolchain ready: backend=$gpu_backend torch=$torch_ver lib=$torch_lib cxx11_abi=$cxx11_abi"
         ;;
     ldd)
         [[ $# -eq 2 ]] || fail "usage: torch-env.sh ldd <binary>"
         [[ -x "$2" ]] || fail "binary is not executable: $2"
-        # Inspect the binary's own RUNPATH. The launcher's build/run environment
-        # deliberately injects LD_LIBRARY_PATH, which would otherwise hide a
-        # missing or incorrect runtime path in the artifact being checked.
         if ! linkage="$(env -u LD_LIBRARY_PATH ldd "$2" 2>&1)"; then
             fail "could not inspect dynamic linkage for $2: $linkage"
         fi

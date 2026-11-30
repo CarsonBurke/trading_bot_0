@@ -12,16 +12,27 @@ use std::{env, fs, io};
 
 const TORCH_VERSION: &str = "2.12.1";
 const PYTHON_PRINT_PYTORCH_DETAILS: &str = r"
-import torch
+import pathlib, torch
 from torch.utils import cpp_extension
 print('LIBTORCH_VERSION:', torch.__version__.split('+')[0])
 print('LIBTORCH_FULL_VERSION:', torch.__version__)
 print('LIBTORCH_CUDA_VERSION:', torch.version.cuda)
+print('LIBTORCH_HIP_VERSION:', torch.version.hip)
 print('LIBTORCH_CXX11:', torch._C._GLIBCXX_USE_CXX11_ABI)
 for include_path in cpp_extension.include_paths():
   print('LIBTORCH_INCLUDE:', include_path)
 for library_path in cpp_extension.library_paths():
   print('LIBTORCH_LIB:', library_path)
+sp = pathlib.Path(torch.__file__).resolve().parent.parent
+rocm_inc = sp / '_rocm_sdk_core' / 'include'
+rocm_libs_inc = sp / '_rocm_sdk_libraries' / 'include'
+rocm_lib = sp / '_rocm_sdk_core' / 'lib'
+if rocm_inc.is_dir():
+  print('LIBTORCH_ROCM_INCLUDE:', rocm_inc)
+if rocm_libs_inc.is_dir():
+  print('LIBTORCH_ROCM_INCLUDE:', rocm_libs_inc)
+if rocm_lib.is_dir():
+  print('LIBTORCH_ROCM_LIB:', rocm_lib)
 ";
 
 const PYTHON_PRINT_INCLUDE_PATH: &str = r"
@@ -62,6 +73,8 @@ struct SystemInfo {
     libtorch_lib_dir: PathBuf,
     link_type: LinkType,
     has_cuda_runtime_headers: bool,
+    is_rocm: bool,
+    rocm_lib_dir: Option<PathBuf>,
 }
 
 #[cfg(feature = "ureq")]
@@ -206,6 +219,9 @@ impl SystemInfo {
             }
         }
         let mut libtorch_lib_dir = None;
+        let mut is_rocm = false;
+        let mut rocm_lib_dir: Option<PathBuf> = None;
+        let mut has_hip_headers = false;
         let cxx11_abi = if env_var_rerun("LIBTORCH_USE_PYTORCH").is_ok() {
             let output = std::process::Command::new(&python_interpreter)
                 .arg("-c")
@@ -220,29 +236,22 @@ impl SystemInfo {
             }
             let supported_torch = include_str!("../../.pytorch-version").trim();
             let mut cxx11_abi = None;
-            let mut full_version_validated = false;
-            let mut cuda_version_validated = false;
+            let mut base_version = String::new();
+            let mut full_version = String::new();
+            let mut cuda_version = String::new();
+            let mut hip_version = String::new();
             for line in String::from_utf8_lossy(&output.stdout).lines() {
                 if let Some(version) = line.strip_prefix("LIBTORCH_VERSION: ") {
-                    version_check(version)?
+                    base_version = version.trim().to_owned();
                 }
                 if let Some(version) = line.strip_prefix("LIBTORCH_FULL_VERSION: ") {
-                    if version.trim() != supported_torch {
-                        anyhow::bail!(
-                            "this repository requires PyTorch {supported_torch}, got {}; run ./setup-fa4.sh and use ./torch-env.sh cargo ...",
-                            version.trim()
-                        );
-                    }
-                    full_version_validated = true;
+                    full_version = version.trim().to_owned();
                 }
                 if let Some(version) = line.strip_prefix("LIBTORCH_CUDA_VERSION: ") {
-                    if version.trim() != "13.0" {
-                        anyhow::bail!(
-                            "this repository requires the CUDA 13.0 PyTorch build, got {}; run ./setup-fa4.sh",
-                            version.trim()
-                        );
-                    }
-                    cuda_version_validated = true;
+                    cuda_version = version.trim().to_owned();
+                }
+                if let Some(version) = line.strip_prefix("LIBTORCH_HIP_VERSION: ") {
+                    hip_version = version.trim().to_owned();
                 }
                 match line.strip_prefix("LIBTORCH_CXX11: ") {
                     Some("True") => cxx11_abi = Some("1".to_owned()),
@@ -255,9 +264,31 @@ impl SystemInfo {
                 if let Some(path) = line.strip_prefix("LIBTORCH_LIB: ") {
                     libtorch_lib_dir = Some(PathBuf::from(path))
                 }
+                if let Some(path) = line.strip_prefix("LIBTORCH_ROCM_INCLUDE: ") {
+                    let p = PathBuf::from(path);
+                    if p.join("hip/hip_runtime.h").exists() {
+                        has_hip_headers = true;
+                    }
+                    libtorch_include_dirs.push(p);
+                }
+                if let Some(path) = line.strip_prefix("LIBTORCH_ROCM_LIB: ") {
+                    rocm_lib_dir = Some(PathBuf::from(path));
+                }
             }
-            if !full_version_validated || !cuda_version_validated {
-                anyhow::bail!("PyTorch did not report its full version and CUDA build");
+            if !hip_version.is_empty() && hip_version != "None" {
+                is_rocm = true;
+            } else {
+                version_check(&base_version)?;
+                if full_version != supported_torch {
+                    anyhow::bail!(
+                        "this repository requires PyTorch {supported_torch}, got {full_version}; run ./setup-fa4.sh and use ./torch-env.sh cargo ..."
+                    );
+                }
+                if cuda_version != "13.0" {
+                    anyhow::bail!(
+                        "this repository requires the CUDA 13.0 PyTorch build, got {cuda_version}; run ./setup-fa4.sh"
+                    );
+                }
             }
             match cxx11_abi {
                 Some(cxx11_abi) => cxx11_abi,
@@ -283,7 +314,11 @@ impl SystemInfo {
             libtorch_lib_dir = Some(lib.join("lib"));
             env_var_rerun("LIBTORCH_CXX11_ABI").unwrap_or_else(|_| "1".to_owned())
         };
-        let has_cuda_runtime_headers = add_cuda_include_dirs(&mut libtorch_include_dirs);
+        let has_cuda_runtime_headers = if is_rocm {
+            has_hip_headers
+        } else {
+            add_cuda_include_dirs(&mut libtorch_include_dirs)
+        };
         let libtorch_lib_dir = libtorch_lib_dir.expect("no libtorch lib dir found");
         let link_type = match env_var_rerun("LIBTORCH_STATIC").as_deref() {
             Err(_) | Ok("0") | Ok("false") | Ok("FALSE") => LinkType::Dynamic,
@@ -297,6 +332,8 @@ impl SystemInfo {
             libtorch_lib_dir,
             link_type,
             has_cuda_runtime_headers,
+            is_rocm,
+            rocm_lib_dir,
         })
     }
 
@@ -418,10 +455,14 @@ impl SystemInfo {
                     .warnings(false)
                     .includes(&self.libtorch_include_dirs)
                     .flag(format!("-Wl,-rpath={}", self.libtorch_lib_dir.display()))
-                    .flag("-std=c++17")
+                    .flag("-std=c++20")
                     .flag(format!("-D_GLIBCXX_USE_CXX11_ABI={}", self.cxx11_abi))
                     .flag("-DGLOG_USE_GLOG_EXPORT")
                     .files(&c_files);
+                if self.is_rocm {
+                    build.define("USE_ROCM", None);
+                    build.define("__HIP_PLATFORM_AMD__", None);
+                }
                 if enable_cuda_graphs {
                     build.define("TCH_CUDA_GRAPHS", None);
                 }
@@ -440,6 +481,10 @@ impl SystemInfo {
                     .flag("/std:c++17")
                     .flag("/p:DefineConstants=GLOG_USE_GLOG_EXPORT")
                     .files(&c_files);
+                if self.is_rocm {
+                    build.define("USE_ROCM", None);
+                    build.define("__HIP_PLATFORM_AMD__", None);
+                }
                 if enable_cuda_graphs {
                     build.define("TCH_CUDA_GRAPHS", None);
                 }
@@ -576,7 +621,7 @@ fn main() -> anyhow::Result<()> {
             si_lib.join("libtorch_hip.so").exists() || si_lib.join("torch_hip.dll").exists();
         println!("cargo:rustc-link-search=native={}", si_lib.display());
 
-        system_info.make(has_cuda && system_info.has_cuda_runtime_headers);
+        system_info.make((has_cuda || use_hip) && system_info.has_cuda_runtime_headers);
 
         println!("cargo:rustc-link-lib=static=tch");
         if use_cuda {
@@ -625,6 +670,19 @@ fn main() -> anyhow::Result<()> {
         }
         if use_hip {
             system_info.link("c10_hip");
+            if let Some(rocm_lib) = &system_info.rocm_lib_dir {
+                println!("cargo:rustc-link-search=native={}", rocm_lib.display());
+                println!("cargo:rustc-link-arg=-Wl,-rpath={}", rocm_lib.display());
+                if let Ok(entries) = fs::read_dir(rocm_lib) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name == "libamdhip64.so" || name.starts_with("libamdhip64.so.") {
+                            println!("cargo:rustc-link-lib=dylib:+verbatim={name}");
+                            break;
+                        }
+                    }
+                }
+            }
         }
 
         let target = env::var("TARGET").context("TARGET variable not set")?;

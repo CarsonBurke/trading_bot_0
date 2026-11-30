@@ -13,6 +13,8 @@ bench_*.json
 *.pyc
 worktrees/
 /.venv-fa4/
+/.venv-gpu/
+/.cache/
 benchmark_results/**/pinned/trading_bot_0
 benchmark_results/**/pinned/report_cli
 benchmark_results/**/*-assets/trading_bot_0*

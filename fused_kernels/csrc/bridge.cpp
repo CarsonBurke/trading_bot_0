@@ -21,8 +21,23 @@
 #include <torch/autograd.h>
 #include <torch/torch.h>
 
+#ifdef USE_ROCM
+#include <c10/hip/HIPStream.h>
+#include <hip/hip_runtime.h>
+using cudaError_t = hipError_t;
+using cudaEvent_t = hipEvent_t;
+#define cudaSuccess hipSuccess
+#define cudaGetErrorString hipGetErrorString
+#define cudaEventCreate hipEventCreate
+#define cudaEventRecord hipEventRecord
+#define cudaEventSynchronize hipEventSynchronize
+#define cudaEventElapsedTime hipEventElapsedTime
+#define cudaEventDestroy hipEventDestroy
+namespace at { namespace cuda { using c10::cuda::getCurrentCUDAStream; } }
+#else
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAStream.h>
+#endif
 
 #include <exception>
 #include <string>

@@ -4314,13 +4314,26 @@ void atg_alias_copy_out(tensor *out__, tensor out, tensor self) {
 
 void atg_align_as(tensor *out__, tensor self, tensor other) {
   PROTECT(
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 15)
+    (void)out__;
+    (void)self;
+    (void)other;
+    TORCH_CHECK(false, "Tensor::align_as was removed in PyTorch 2.15");
+#else
     auto outputs__ = self->align_as(*other);
     out__[0] = new torch::Tensor(outputs__);
+#endif
   )
 }
 
 tensor *atg_align_tensors(tensor *tensors_data, int tensors_len) {
   PROTECT(
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 15)
+    (void)tensors_data;
+    (void)tensors_len;
+    TORCH_CHECK(false, "torch::align_tensors was removed in PyTorch 2.15");
+    return nullptr;
+#else
     auto outputs__ = torch::align_tensors(of_carray_tensor(tensors_data, tensors_len));
     int sz = outputs__.size();
     torch::Tensor **out__ = (torch::Tensor**)malloc((sz + 1) * sizeof(torch::Tensor*));
@@ -4328,6 +4341,7 @@ tensor *atg_align_tensors(tensor *tensors_data, int tensors_len) {
       out__[i] = new torch::Tensor(outputs__[i]);
     out__[sz] = nullptr;
     return out__;
+#endif
   )
   return nullptr;
 }
@@ -5865,7 +5879,11 @@ void atg_channel_shuffle_out(tensor *out__, tensor out, tensor self, int64_t gro
 
 void atg_cholesky(tensor *out__, tensor self, int upper) {
   PROTECT(
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 15)
+    auto outputs__ = torch::linalg_cholesky(*self, (bool)upper);
+#else
     auto outputs__ = torch::cholesky(*self, (bool)upper);
+#endif
     out__[0] = new torch::Tensor(outputs__);
   )
 }
@@ -5886,7 +5904,11 @@ void atg_cholesky_inverse_out(tensor *out__, tensor out, tensor self, int upper)
 
 void atg_cholesky_out(tensor *out__, tensor out, tensor self, int upper) {
   PROTECT(
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 15)
+    auto outputs__ = torch::linalg_cholesky_out(*out, *self, (bool)upper);
+#else
     auto outputs__ = torch::cholesky_out(*out, *self, (bool)upper);
+#endif
     out__[0] = new torch::Tensor(outputs__);
   )
 }
@@ -13891,7 +13913,11 @@ int64_t atg_q_zero_point(tensor self) {
 
 void atg_qr(tensor *out__, tensor self, int some) {
   PROTECT(
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 15)
+    auto outputs__ = torch::linalg_qr(*self, (bool)some ? "reduced" : "complete");
+#else
     auto outputs__ = torch::qr(*self, (bool)some);
+#endif
     out__[0] = new torch::Tensor(std::get<0>(outputs__));
     out__[1] = new torch::Tensor(std::get<1>(outputs__));
   )
@@ -13899,7 +13925,11 @@ void atg_qr(tensor *out__, tensor self, int some) {
 
 void atg_qr_q(tensor *out__, tensor Q, tensor R, tensor self, int some) {
   PROTECT(
+#if TORCH_VERSION_MAJOR > 2 || (TORCH_VERSION_MAJOR == 2 && TORCH_VERSION_MINOR >= 15)
+    auto outputs__ = torch::linalg_qr_out(*Q, *R, *self, (bool)some ? "reduced" : "complete");
+#else
     auto outputs__ = torch::qr_out(*Q, *R, *self, (bool)some);
+#endif
     out__[0] = new torch::Tensor(std::get<0>(outputs__));
     out__[1] = new torch::Tensor(std::get<1>(outputs__));
   )

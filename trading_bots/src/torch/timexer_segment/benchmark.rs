@@ -202,35 +202,125 @@ pub struct HardwareSampler {
     thread: Option<thread::JoinHandle<Result<Vec<[f64; 5]>>>>,
 }
 
+fn find_amd_sysfs_device() -> Option<PathBuf> {
+    let drm = std::fs::read_dir("/sys/class/drm").ok()?;
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in drm.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !name_str.starts_with("card") || name_str.contains('-') {
+            continue;
+        }
+        let dev_dir = entry.path().join("device");
+        let vram_total = std::fs::read_to_string(dev_dir.join("mem_info_vram_total"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        if vram_total > 0 && dev_dir.join("gpu_busy_percent").exists() {
+            if best.as_ref().is_none_or(|(b, _)| vram_total > *b) {
+                best = Some((vram_total, dev_dir));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn read_amd_power_watts(dev_dir: &Path) -> f64 {
+    let Ok(entries) = std::fs::read_dir(dev_dir.join("hwmon")) else {
+        return 0.0;
+    };
+    for entry in entries.flatten() {
+        for file in ["power1_average", "power1_input"] {
+            if let Ok(raw) = std::fs::read_to_string(entry.path().join(file)) {
+                if let Ok(uw) = raw.trim().parse::<f64>() {
+                    return uw / 1_000_000.0;
+                }
+            }
+        }
+    }
+    0.0
+}
+
+/// The board power limit in watts, the AMD counterpart of NVML's power management limit.
+fn read_amd_power_cap_watts(dev_dir: &Path) -> Result<f64> {
+    for entry in std::fs::read_dir(dev_dir.join("hwmon"))?.flatten() {
+        if let Ok(raw) = std::fs::read_to_string(entry.path().join("power1_cap")) {
+            return Ok(raw.trim().parse::<f64>()? / 1_000_000.0);
+        }
+    }
+    anyhow::bail!("no hwmon power1_cap under {}", dev_dir.display())
+}
+
 impl HardwareSampler {
     pub fn start() -> Result<Self> {
-        let uuid = Python::attach(|py| -> Result<String> {
-            Ok(py
-                .import("torch")?
-                .getattr("cuda")?
-                .call_method1("get_device_properties", (0,))?
-                .getattr("uuid")?
-                .str()?
-                .to_str()?
-                .to_owned())
-        })?;
-        let nvml = Nvml::init()?;
-        nvml.device_by_uuid(uuid.as_str())
-            .context("map CUDA device UUID to NVML")?;
+        if let Ok(nvml) = Nvml::init() {
+            let uuid = Python::attach(|py| -> Result<String> {
+                Ok(py
+                    .import("torch")?
+                    .getattr("cuda")?
+                    .call_method1("get_device_properties", (0,))?
+                    .getattr("uuid")?
+                    .str()?
+                    .to_str()?
+                    .to_owned())
+            })?;
+            nvml.device_by_uuid(uuid.as_str())
+                .context("map CUDA device UUID to NVML")?;
+            let (stop, receive) = mpsc::channel();
+            let thread = thread::spawn(move || -> Result<_> {
+                let device = nvml.device_by_uuid(uuid.as_str())?;
+                let started = Instant::now();
+                let mut values = Vec::new();
+                loop {
+                    let use_rates = device.utilization_rates()?;
+                    let memory = device.memory_info()?;
+                    values.push([
+                        started.elapsed().as_secs_f64() * 1000.,
+                        use_rates.gpu as f64,
+                        use_rates.memory as f64,
+                        memory.used as f64 / 1048576.,
+                        device.power_usage()? as f64 / 1000.,
+                    ]);
+                    if receive.recv_timeout(Duration::from_millis(100)).is_ok() {
+                        break;
+                    }
+                }
+                Ok(values)
+            });
+            return Ok(Self {
+                stop,
+                thread: Some(thread),
+            });
+        }
+
+        // AMD ROCm sysfs fallback (discrete GPU with largest VRAM).
+        let dev_dir = find_amd_sysfs_device()
+            .context("neither NVML nor AMD DRM sysfs telemetry available")?;
         let (stop, receive) = mpsc::channel();
         let thread = thread::spawn(move || -> Result<_> {
-            let device = nvml.device_by_uuid(uuid.as_str())?;
             let started = Instant::now();
             let mut values = Vec::new();
             loop {
-                let use_rates = device.utilization_rates()?;
-                let memory = device.memory_info()?;
+                let gpu_busy = std::fs::read_to_string(dev_dir.join("gpu_busy_percent"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let mem_busy = std::fs::read_to_string(dev_dir.join("mem_busy_percent"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let mem_used_mib = std::fs::read_to_string(dev_dir.join("mem_info_vram_used"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0)
+                    / 1_048_576.0;
+                let power_w = read_amd_power_watts(&dev_dir);
                 values.push([
                     started.elapsed().as_secs_f64() * 1000.,
-                    use_rates.gpu as f64,
-                    use_rates.memory as f64,
-                    memory.used as f64 / 1048576.,
-                    device.power_usage()? as f64 / 1000.,
+                    gpu_busy,
+                    mem_busy,
+                    mem_used_mib,
+                    power_w,
                 ]);
                 if receive.recv_timeout(Duration::from_millis(100)).is_ok() {
                     break;
@@ -295,11 +385,17 @@ pub fn write_hardware(output: &Path, title: &str, samples: &[[f64; 5]]) -> Resul
             device.getattr("total_memory")?.extract()?,
         ))
     })?;
-    let nvml = Nvml::init()?;
-    let power_limit = nvml
-        .device_by_uuid(uuid.as_str())?
-        .power_management_limit()? as f64
-        / 1000.;
+    let power_limit = match Nvml::init() {
+        Ok(nvml) => {
+            nvml.device_by_uuid(uuid.as_str())?
+                .power_management_limit()? as f64
+                / 1000.
+        }
+        Err(_) => read_amd_power_cap_watts(
+            &find_amd_sysfs_device()
+                .context("neither NVML nor AMD DRM sysfs telemetry available")?,
+        )?,
+    };
     let memory_mib = total_memory as f64 / 1048576.;
     let peak_memory = samples.iter().map(|row| row[3]).fold(0., f64::max);
     let peak_power = samples.iter().map(|row| row[4]).fold(0., f64::max);

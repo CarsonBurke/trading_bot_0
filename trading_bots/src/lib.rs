@@ -1,7 +1,5 @@
 // For burn Wgpu
 #![recursion_limit = "256"]
-#![feature(f16)]
-#![feature(stdarch_x86_avx512_bf16)]
 
 pub mod agent;
 pub mod charts;

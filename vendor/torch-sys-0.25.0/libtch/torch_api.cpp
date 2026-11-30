@@ -1,10 +1,17 @@
 #include "torch_api.h"
 #include <ATen/autocast_mode.h>
 #ifdef TCH_CUDA_GRAPHS
+#ifdef USE_ROCM
+#include <ATen/hip/HIPGraph.h>
+#include <c10/hip/HIPGuard.h>
+#include <c10/hip/HIPStream.h>
+#include <hip/hip_runtime.h>
+#else
 #include <ATen/cuda/CUDAGraph.h>
 #include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
+#endif
 #endif
 #include <map>
 #include <memory>
@@ -65,9 +72,19 @@ struct TchCudaGraph {
 // host stall, just an event the waiter stream blocks on.
 static void stream_wait_stream(const c10::cuda::CUDAStream &waiter,
                                const c10::cuda::CUDAStream &waited_on) {
+#ifdef USE_ROCM
+  hipEvent_t event = nullptr;
+  TORCH_CHECK(hipEventCreateWithFlags(&event, hipEventDisableTiming) == hipSuccess,
+              "hipEventCreateWithFlags failed");
+  hipError_t rec = hipEventRecord(event, waited_on.stream());
+  hipError_t wait = (rec == hipSuccess) ? hipStreamWaitEvent(waiter.stream(), event, 0) : rec;
+  (void)hipEventDestroy(event);
+  TORCH_CHECK(wait == hipSuccess, "hipStreamWaitEvent failed");
+#else
   at::cuda::CUDAEvent event;
   event.record(waited_on);
   event.block(waiter);
+#endif
 }
 
 // The capture stream shared by every graph in one private mempool. The caching
