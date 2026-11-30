@@ -6,6 +6,7 @@ pub mod ingest;
 pub mod macro_econ;
 pub mod polygon;
 pub mod universe;
+pub mod yahoo_ingest;
 
 pub use earnings::{get_cached_earnings_data_any, get_earnings_data_any, EarningsReport};
 

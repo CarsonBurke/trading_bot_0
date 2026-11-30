@@ -84,6 +84,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Pure-Rust Yahoo Finance + S&P 1500 daily OHLCV ingestion into PackedBar files.
+    IngestDailyYahoo(trading_bot_0::data::yahoo_ingest::YahooIngestArgs),
+    /// Benchmark GPU BF16 GEMM, Flash SDPA, and MarketPanelNet throughput on ROCm or CUDA.
+    BenchmarkPanelGpu(torch::panel_alpha::runner::PanelBenchArgs),
+    /// Run strict-chronological quantitative baselines (SPY, HAR-RV, factors, CS-Ridge) on validation.
+    PanelBaselines(torch::panel_alpha::baselines::BaselinesArgs),
+    /// Train cross-sectional MarketPanelNet or SingleTicker ablation on GPU (ROCm/CUDA).
+    TrainPanelAlpha(torch::panel_alpha::runner::PanelTrainArgs),
+    /// Evaluate a single checkpoint or diverse multi-model ensemble on validation or locked test.
+    EvaluatePanelEnsemble(torch::panel_alpha::runner::PanelEnsembleArgs),
+    /// Run strict-chronological 5-minute intraday baselines (SPY, factors, CS-Ridge, ToD-Ridge).
+    Intraday5mBaselines(torch::intraday_5m::baselines::Intraday5mBaselinesArgs),
+    /// Train full-universe 5-minute cross-sectional intraday alpha models on GPU (ROCm/CUDA).
+    TrainIntraday5m(torch::intraday_5m::runner::Intraday5mTrainArgs),
+    /// Evaluate a 5-minute intraday checkpoint or multi-family ensemble on validation or locked test.
+    EvaluateIntraday5mEnsemble(torch::intraday_5m::runner::Intraday5mEnsembleArgs),
+    /// Train Dense-in-Time Axial Spatiotemporal 5-minute Transformer (`[B_seq, L, N, D]`).
+    TrainDenseAxial(torch::intraday_5m::dense_axial::DenseAxialTrainArgs),
+    /// Evaluate a Dense-in-Time Axial Spatiotemporal checkpoint on validation or locked test.
+    EvaluateDenseAxial(torch::intraday_5m::dense_axial::DenseAxialEvalArgs),
     /// Benchmark complete long-history TimeXer training steps and GPU occupancy.
     BenchmarkTimexerSegment(torch::timexer_segment::benchmark::BenchmarkArgs),
     /// Attribute host batch assembly cost component by component, on the real corpus, CPU only.
@@ -1896,6 +1916,75 @@ async fn run() {
                 .await
                 .expect("TimeXer benchmark panicked")
                 .expect("TimeXer benchmark failed");
+        }
+        Some(Commands::IngestDailyYahoo(args)) => {
+            let args = args.clone();
+            trading_bot_0::data::yahoo_ingest::run_async(args)
+                .await
+                .expect("Yahoo daily ingestion failed");
+        }
+        Some(Commands::BenchmarkPanelGpu(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::panel_alpha::runner::run_benchmark(args))
+                .await
+                .expect("Panel GPU benchmark panicked")
+                .expect("Panel GPU benchmark failed");
+        }
+        Some(Commands::PanelBaselines(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::panel_alpha::baselines::run(args))
+                .await
+                .expect("Panel baselines panicked")
+                .expect("Panel baselines failed");
+        }
+        Some(Commands::TrainPanelAlpha(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::panel_alpha::runner::run_train(args))
+                .await
+                .expect("Panel alpha training panicked")
+                .expect("Panel alpha training failed");
+        }
+        Some(Commands::EvaluatePanelEnsemble(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::panel_alpha::runner::run_ensemble_eval(args))
+                .await
+                .expect("Panel ensemble evaluation panicked")
+                .expect("Panel ensemble evaluation failed");
+        }
+        Some(Commands::Intraday5mBaselines(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::baselines::run(args))
+                .await
+                .expect("Intraday 5m baselines panicked")
+                .expect("Intraday 5m baselines failed");
+        }
+        Some(Commands::TrainIntraday5m(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::runner::run_train(args))
+                .await
+                .expect("Intraday 5m training panicked")
+                .expect("Intraday 5m training failed");
+        }
+        Some(Commands::EvaluateIntraday5mEnsemble(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::runner::run_ensemble_eval(args))
+                .await
+                .expect("Intraday 5m ensemble evaluation panicked")
+                .expect("Intraday 5m ensemble evaluation failed");
+        }
+        Some(Commands::TrainDenseAxial(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::dense_axial::run_train_dense_axial(args))
+                .await
+                .expect("DenseAxial training panicked")
+                .expect("DenseAxial training failed");
+        }
+        Some(Commands::EvaluateDenseAxial(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::dense_axial::run_eval_dense_axial(args))
+                .await
+                .expect("DenseAxial evaluation panicked")
+                .expect("DenseAxial evaluation failed");
         }
         Some(Commands::BenchmarkTimexerSegment(args)) => {
             let args = args.clone();
