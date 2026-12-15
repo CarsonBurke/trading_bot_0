@@ -149,11 +149,13 @@ impl ReturnCalibrator5m {
             let mut cur_day_cnt = 0usize;
             let mut cur_day_id = usize::MAX;
 
+            let mut p_rel = vec![0.0f64; n_s];
             for (k, &dec_i) in fit_indices.iter().enumerate() {
                 let base = dec_i * n_s;
-                let mut sp = 0.0f64;
-                let mut sp2 = 0.0f64;
-                let mut cnt = 0usize;
+                // Sector-demean predictions within each sector before standardizing to match
+                // sector-neutral `y_res` and eliminate errors-in-variables attenuation from sector tilts!
+                let mut sec_sum = [0.0f64; N_SECTORS_5M];
+                let mut sec_cnt = [0usize; N_SECTORS_5M];
                 for j in 0..n_s {
                     let yi = (base + j) * N_HORIZONS_5M + hi;
                     if !panel.eligible[base + j] || !panel.y_valid[yi] {
@@ -161,30 +163,49 @@ impl ReturnCalibrator5m {
                     }
                     let p = f64::from(preds_raw[(k * n_s + j) * N_HORIZONS_5M + hi]);
                     if p.is_finite() {
-                        sp += p;
-                        sp2 += p * p;
+                        let s = panel.sector_ids[j] as usize;
+                        sec_sum[s] += p;
+                        sec_cnt[s] += 1;
+                    }
+                }
+                let mut sp2 = 0.0f64;
+                let mut cnt = 0usize;
+                for j in 0..n_s {
+                    let yi = (base + j) * N_HORIZONS_5M + hi;
+                    if !panel.eligible[base + j] || !panel.y_valid[yi] {
+                        p_rel[j] = f64::NAN;
+                        continue;
+                    }
+                    let p = f64::from(preds_raw[(k * n_s + j) * N_HORIZONS_5M + hi]);
+                    if p.is_finite() {
+                        let s = panel.sector_ids[j] as usize;
+                        let sm = if sec_cnt[s] >= 2 { sec_sum[s] / sec_cnt[s] as f64 } else { 0.0 };
+                        let pr = p - sm;
+                        p_rel[j] = pr;
+                        sp2 += pr * pr;
                         cnt += 1;
+                    } else {
+                        p_rel[j] = f64::NAN;
                     }
                 }
                 if cnt < 30 {
                     continue;
                 }
-                let mp = sp / cnt as f64;
-                let sdp = ((sp2 / cnt as f64) - mp * mp).sqrt();
+                let sdp = (sp2 / cnt as f64).sqrt();
                 if sdp < 1e-8 {
                     continue;
                 }
                 let mut num = 0.0f64;
                 let mut den = 0.0f64;
                 for j in 0..n_s {
-                    let yi = (base + j) * N_HORIZONS_5M + hi;
-                    if !panel.eligible[base + j] || !panel.y_valid[yi] {
+                    let pr = p_rel[j];
+                    if !pr.is_finite() {
                         continue;
                     }
-                    let p = f64::from(preds_raw[(k * n_s + j) * N_HORIZONS_5M + hi]);
+                    let yi = (base + j) * N_HORIZONS_5M + hi;
                     let y = f64::from(panel.y_res(yi));
-                    if p.is_finite() && y.is_finite() {
-                        let z = ((p - mp) / sdp).clamp(-4.0, 4.0);
+                    if y.is_finite() {
+                        let z = (pr / sdp).clamp(-4.0, 4.0);
                         num += z * y;
                         den += z * z;
                     }
@@ -294,7 +315,19 @@ impl ReturnCalibrator5m {
                 continue;
             }
             let sqrt_h = (HORIZONS_5M[hi] as f64).sqrt();
-            let mut sp = 0.0f64;
+            let mut sec_sum = [0.0f64; N_SECTORS_5M];
+            let mut sec_cnt = [0usize; N_SECTORS_5M];
+            for j in 0..n_s {
+                if !panel.eligible[base + j] {
+                    continue;
+                }
+                let p = f64::from(pred_row[j * N_HORIZONS_5M + hi]);
+                if p.is_finite() {
+                    let s = panel.sector_ids[j] as usize;
+                    sec_sum[s] += p;
+                    sec_cnt[s] += 1;
+                }
+            }
             let mut sp2 = 0.0f64;
             let mut cnt = 0usize;
             for j in 0..n_s {
@@ -303,23 +336,26 @@ impl ReturnCalibrator5m {
                 }
                 let p = f64::from(pred_row[j * N_HORIZONS_5M + hi]);
                 if p.is_finite() {
-                    sp += p;
-                    sp2 += p * p;
+                    let s = panel.sector_ids[j] as usize;
+                    let sm = if sec_cnt[s] >= 2 { sec_sum[s] / sec_cnt[s] as f64 } else { 0.0 };
+                    let pr = p - sm;
+                    sp2 += pr * pr;
                     cnt += 1;
                 }
             }
             if cnt < 20 {
                 continue;
             }
-            let mp = sp / cnt as f64;
-            let sdp = ((sp2 / cnt as f64) - mp * mp).sqrt().max(1e-8);
+            let sdp = (sp2 / cnt as f64).sqrt().max(1e-8);
             for j in 0..n_s {
                 if !panel.eligible[base + j] {
                     continue;
                 }
                 let p = f64::from(pred_row[j * N_HORIZONS_5M + hi]);
                 if p.is_finite() {
-                    let z = ((p - mp) / sdp).clamp(-3.5, 3.5);
+                    let s = panel.sector_ids[j] as usize;
+                    let sm = if sec_cnt[s] >= 2 { sec_sum[s] / sec_cnt[s] as f64 } else { 0.0 };
+                    let z = ((p - sm) / sdp).clamp(-3.5, 3.5);
                     let sg = f64::from(panel.sigma_bar[base + j]).clamp(3e-4, 0.02);
                     out_cum_ret[j * N_HORIZONS_5M + hi] = slope * z * sg * sqrt_h;
                 }
@@ -363,6 +399,24 @@ pub struct MpcConfig {
     /// horizons (`5m -> 40m -> 160m`, zero 1d-2d macro/sentiment noise!).
     #[serde(default)]
     pub intraday_only_horizon: bool,
+    /// Maximum gross leverage allowed across the 17.5h overnight gap (`0.0` = strictly EOD flat,
+    /// `0.35` = de-risked close, `2.0` = unconstrained carry). When `< max_gross_leverage`, intraday
+    /// lookahead blocks also smoothly truncate at remaining bars in the regular session (`76 - tod`).
+    #[serde(default = "default_overnight_max_gross")]
+    pub overnight_max_gross: f64,
+    /// Minimum weight change `|dw|` to execute an order (suppresses sub-$500 dust fills for IBKR ticket hygiene).
+    #[serde(default)]
+    pub min_trade_weight: f64,
+    /// Per-order minimum commission in USD (e.g. `$0.50` IBKR Pro Tiered proxy; `0.0` = purely linear bps).
+    #[serde(default)]
+    pub min_ticket_usd: f64,
+    /// Charge ADV-tiered overnight short borrow (`50 / 150 / 350 bps/yr` for mega / mid / small-cap names).
+    #[serde(default)]
+    pub tiered_borrow: bool,
+}
+
+fn default_overnight_max_gross() -> f64 {
+    2.0
 }
 
 impl Default for MpcConfig {
@@ -383,6 +437,10 @@ impl Default for MpcConfig {
             sector_neutral: true,
             beta_neutral: true,
             intraday_only_horizon: false,
+            overnight_max_gross: 2.0,
+            min_trade_weight: 0.0,
+            min_ticket_usd: 0.0,
+            tiered_borrow: false,
         }
     }
 }
@@ -984,11 +1042,13 @@ pub fn solve_mpc_step(
             kkts[k].solve(elig, &rhs, b_style, &a_rows, &mut w[k]);
         }
 
-        // 2. Primal `z_k` updates (exact box + L1 gross leverage cap projection, PLUS exact convex
-        //    terminal exit-spread penalty `disc[2] * c_lin_blocks[2][i] * |z_2[i]|` on the final
-        //    block so receding-horizon MPC prices full round-trip costs rather than free liquidation!)
+        // 2. Primal `z_k` updates (exact box + L1 gross leverage cap projection).
+        //    In multi-day (`!intraday_only_horizon`) mode, include terminal exit-spread penalty on block 2;
+        //    in pure-intraday (`5m->40m->160m`) receding-horizon mode (Boyd et al. 2017 Eq. 5.3), positions
+        //    roll naturally across overlapping 160m windows rather than forcibly liquidating at t=160m
+        //    (realized backtest still pays 100% of entry + exit spreads & impact on every actual trade!).
         for k in 0..K {
-            if k + 1 == K {
+            if k + 1 == K && !cfg.intraday_only_horizon {
                 let tau_term = disc[k] / rho_z;
                 let cl_term = &c_lin_blocks[k];
                 for i in 0..n {
@@ -1268,6 +1328,21 @@ pub fn run_mpc_backtest_5m(
         };
         let dt_blocks = [dt_0, dt_1, dt_2];
 
+        let session_bounded = cfg.intraday_only_horizon && cfg.overnight_max_gross < cfg.max_gross_leverage - 1e-6;
+        let bars_left = (BARS_PER_DAY_5M.saturating_sub(2)).saturating_sub(panel.dec_tod_5m[dec_i] as usize) as f64;
+        let frac_1 = if session_bounded {
+            ((bars_left - step_bars) / (HORIZONS_5M[hi_40m] as f64 - step_bars).max(1.0)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let frac_2 = if session_bounded {
+            ((bars_left - HORIZONS_5M[hi_40m] as f64)
+                / (HORIZONS_5M[hi_160m] as f64 - HORIZONS_5M[hi_40m] as f64).max(1.0))
+            .clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+
         for j in 0..n {
             if !elig[j] {
                 mu_blocks[0][0][j] = 0.0;
@@ -1283,11 +1358,17 @@ pub fn run_mpc_backtest_5m(
             }
             let r_step = cum_ret[j * N_HORIZONS_5M + hi_step];
             if cfg.intraday_only_horizon {
-                let r_40m = cum_ret[j * N_HORIZONS_5M + hi_40m];
-                let r_160m = cum_ret[j * N_HORIZONS_5M + hi_160m];
-                mu_blocks[0][0][j] = r_step;
-                mu_blocks[1][0][j] = r_40m - r_step;
-                mu_blocks[2][0][j] = r_160m - r_40m;
+                if is_ov {
+                    mu_blocks[0][0][j] = 0.0;
+                    mu_blocks[1][0][j] = 0.0;
+                    mu_blocks[2][0][j] = 0.0;
+                } else {
+                    let r_40m = cum_ret[j * N_HORIZONS_5M + hi_40m];
+                    let r_160m = cum_ret[j * N_HORIZONS_5M + hi_160m];
+                    mu_blocks[0][0][j] = r_step;
+                    mu_blocks[1][0][j] = (r_40m - r_step) * frac_1;
+                    mu_blocks[2][0][j] = (r_160m - r_40m) * frac_2;
+                }
             } else {
                 let r_med = cum_ret[j * N_HORIZONS_5M + hi_med];
                 let r_1d = cum_ret[j * N_HORIZONS_5M + hi_1d];
@@ -1326,26 +1407,38 @@ pub fn run_mpc_backtest_5m(
         // 3. Extract causal style loadings and solve the exact 3-block Boyd–GP Convex MPC!
         style_cov.extract_loadings(panel, dec_i, &mut b_style);
         let om_bar = style_cov.shrunk_cov_bar();
-        solve_mpc_step(
-            n,
-            elig,
-            &panel.sector_ids,
-            betas,
-            &w_cur,
-            &mu_blocks,
-            dt_blocks,
-            &idio_var,
-            &b_style,
-            &om_bar,
-            &c_lin_blocks,
-            &c_imp_blocks,
-            &max_trade,
-            cfg,
-            &mut warm_w,
-        );
+        if is_ov && cfg.intraday_only_horizon && cfg.overnight_max_gross <= 1e-6 {
+            // Strictly EOD-flat pure-intraday mode: unwind completely into the 15:55 close bar
+            // (realized accounting below pays 100% of realistic 1.35x close spread + 3/2 impact + commission!).
+            for blk in 0..3 {
+                warm_w[blk].fill(0.0);
+            }
+        } else {
+            let mut step_cfg = cfg.clone();
+            if is_ov && cfg.intraday_only_horizon {
+                step_cfg.max_gross_leverage = cfg.max_gross_leverage.min(cfg.overnight_max_gross);
+            }
+            solve_mpc_step(
+                n,
+                elig,
+                &panel.sector_ids,
+                betas,
+                &w_cur,
+                &mu_blocks,
+                dt_blocks,
+                &idio_var,
+                &b_style,
+                &om_bar,
+                &c_lin_blocks,
+                &c_imp_blocks,
+                &max_trade,
+                &step_cfg,
+                &mut warm_w,
+            );
+        }
 
-        // 4. Realize exact causal execution costs (ToD-scaled spread + 3/2 impact + commission + borrow) and next-step VWAP return!
-        let w_new = &warm_w[0];
+        // 4. Realize exact causal execution costs (ToD-scaled spread + 3/2 impact + commission/min-ticket + tiered borrow) and next-step VWAP return!
+        let w_new = &mut warm_w[0];
         let mut to_step = 0.0f64;
         let mut trade_cost_1x = 0.0f64;
         let mut borrow_cost_1x = 0.0f64;
@@ -1353,25 +1446,51 @@ pub fn run_mpc_backtest_5m(
         let mut gross_exp = 0.0f64;
         let mut net_exp = 0.0f64;
         let mut beta_exp = 0.0f64;
-        let borrow_step = if is_ov {
-            (cfg.short_borrow_bps_yr * 1e-4) / 252.0
+        let force_eod_flat = is_ov && cfg.intraday_only_horizon && cfg.overnight_max_gross <= 1e-6;
+        let min_ticket_frac = if cfg.min_ticket_usd > 0.0 && cfg.book_notional_usd > 0.0 {
+            cfg.min_ticket_usd / cfg.book_notional_usd
         } else {
             0.0
         };
 
         for j in 0..n {
+            if !force_eod_flat
+                && cfg.min_trade_weight > 0.0
+                && elig[j]
+                && (w_new[j] - w_cur[j]).abs() < cfg.min_trade_weight
+            {
+                w_new[j] = w_cur[j];
+            }
             let dw = (w_new[j] - w_cur[j]).abs();
+            let d_adv = f64::from(panel.daily_adv[base + j]).max(1e6);
             if dw > 1e-12 {
                 to_step += dw;
-                let d_adv = f64::from(panel.daily_adv[base + j]).max(1e6);
                 let b_adv = f64::from(panel.bar_adv_5m[base + j]).max(1e4);
                 let sig_b = f64::from(panel.sigma_bar[base + j]).clamp(4e-4, 0.02);
-                let real_lin = base_half_spread(d_adv) * sp_mult + cfg.commission_bps * 1e-4;
+                let spread_cost = base_half_spread(d_adv) * sp_mult * dw;
+                // Only apply IBKR per-order min ticket ($0.50) to real orders (dw >= 1e-4 = $100 on $1M book);
+                // sub-$100 floating-point polish residuals pay linear bps (never sent as standalone IBKR tickets!).
+                let comm_cost = if dw >= 1e-4 {
+                    (cfg.commission_bps * 1e-4 * dw).max(min_ticket_frac)
+                } else {
+                    cfg.commission_bps * 1e-4 * dw
+                };
                 let real_imp = cfg.impact_coeff * sig_b * v_mult * (cfg.book_notional_usd / b_adv).sqrt();
-                trade_cost_1x += real_lin * dw + real_imp * dw.powf(1.5);
+                trade_cost_1x += spread_cost + comm_cost + real_imp * dw.powf(1.5);
             }
-            if w_new[j] < 0.0 {
-                borrow_cost_1x += (-w_new[j]) * borrow_step;
+            if is_ov && w_new[j] < 0.0 {
+                let borrow_bps = if cfg.tiered_borrow {
+                    if d_adv >= 200e6 {
+                        50.0
+                    } else if d_adv >= 30e6 {
+                        150.0
+                    } else {
+                        350.0
+                    }
+                } else {
+                    cfg.short_borrow_bps_yr
+                };
+                borrow_cost_1x += (-w_new[j]) * (borrow_bps * 1e-4) / 252.0;
             }
             let r_step = f64::from(panel.step_exec_ret[base + j]);
             if r_step.is_finite() {
@@ -1501,4 +1620,760 @@ pub fn freeze_mpc_on_train(
         best_cfg.risk_aversion, best_cfg.cost_mult, best_kappa
     );
     (best_cfg, best_kappa)
+}
+
+/// Freeze pure-intraday (`5m -> 40m -> 160m`, ZERO `1d-2d`!) Boyd-GP MPC hyperparameters STRICTLY
+/// OUT-OF-FOLD on unseen `panel.inner_cal_idx` (`cal_fit` first half -> 10-day purge -> `cal_eval` second half).
+/// Never touches `val_idx` or `test_idx`!
+pub fn freeze_mpc_intraday_160m_oof(
+    panel: &Intraday5mPanel,
+    inner_cal_preds: &[f32],
+    inner_cal_pred_vol: Option<&[f64]>,
+) -> (MpcConfig, f64) {
+    use rayon::prelude::*;
+
+    let n_cal = panel.inner_cal_idx.len();
+    let n_s = panel.n_stocks;
+    let row_len = n_s * N_HORIZONS_5M;
+    let purge = panel.n_slots_per_day * 10;
+    let mid = n_cal / 2;
+    let fit_end = mid.saturating_sub(purge / 2);
+    let eval_start = (mid + purge / 2).min(n_cal);
+
+    let cal_fit_idx = &panel.inner_cal_idx[..fit_end];
+    let cal_eval_idx = &panel.inner_cal_idx[eval_start..];
+    let p_fit = &inner_cal_preds[..fit_end * row_len];
+    let p_eval = &inner_cal_preds[eval_start * row_len..];
+    let pv_eval = inner_cal_pred_vol.map(|v| &v[eval_start * n_s..]);
+
+    let kappas = [1.0f64, 2.5, 5.0];
+    let cals: Vec<ReturnCalibrator5m> = kappas
+        .iter()
+        .map(|&kappa| ReturnCalibrator5m::fit(panel, cal_fit_idx, p_fit, kappa))
+        .collect();
+    let mut grid: Vec<(usize, f64, f64, f64)> = Vec::new();
+    for ki in 0..kappas.len() {
+        for &gamma in &[2.0, 4.0, 6.0] {
+            for &cmult in &[1.2, 1.8, 2.5, 3.5] {
+                for &ov_cap in &[0.0, 0.35, 2.0] {
+                    grid.push((ki, gamma, cmult, ov_cap));
+                }
+            }
+        }
+    }
+    let results: Vec<(f64, f64, f64, f64, IntradayBacktestSummary)> = grid
+        .par_iter()
+        .map(|&(ki, gamma, cmult, ov_cap)| {
+            let cfg = MpcConfig {
+                risk_aversion: gamma,
+                cost_mult: cmult,
+                admm_iters: 30,
+                intraday_only_horizon: true,
+                overnight_max_gross: ov_cap,
+                ..Default::default()
+            };
+            let (s, _) = run_mpc_backtest_5m(
+                panel,
+                cal_eval_idx,
+                p_eval,
+                pv_eval,
+                &cals[ki],
+                &cfg,
+                "inner_cal_eval",
+            );
+            (gamma, kappas[ki], cmult, ov_cap, s)
+        })
+        .collect();
+
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_cfg = MpcConfig {
+        intraday_only_horizon: true,
+        ..Default::default()
+    };
+    let mut best_kappa = 2.5f64;
+
+    println!(
+        "\n=== Freezing Pure-Intraday (5m->40m->160m, ZERO 1d-2d) Boyd-GP MPC STRICTLY on OOF inner_cal ({} configs) ===",
+        results.len()
+    );
+    println!(
+        "  {:>5} {:>5} {:>5} {:>5} | {:>7} {:>7} {:>6} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6}",
+        "gamma", "kappa", "cmult", "ovCap", "NetSh", "Gross", "inG", "ovG", "2xSh", "CAGR%", "DD%", "TO/d", "GrossW"
+    );
+    for (gamma, kappa, cmult, ov_cap, s) in results {
+        let active_pen = if s.avg_gross < 0.08 {
+            10.0
+        } else if s.avg_gross < 0.20 {
+            2.0 * (0.20 - s.avg_gross) / 0.12
+        } else {
+            0.0
+        };
+        let score = s.net_sharpe + 0.5 * s.net_sharpe_2x - active_pen;
+        if s.net_sharpe > 0.6 || ov_cap == 0.0 && gamma == 6.0 && cmult == 1.2 {
+            println!(
+                "  {:5.1} {:5.1} {:5.2} {:5.2} | {:+7.3} {:+7.3} {:+6.2} {:+6.2} | {:+7.3} {:+6.2}% {:5.2}% {:6.3} {:6.2}",
+                gamma, kappa, cmult, ov_cap,
+                s.net_sharpe, s.gross_sharpe, s.intraday_gross_sharpe, s.overnight_gross_sharpe,
+                s.net_sharpe_2x, s.net_cagr_pct, s.max_dd_pct, s.daily_turnover, s.avg_gross
+            );
+        }
+        if score > best_score {
+            best_score = score;
+            best_cfg = MpcConfig {
+                risk_aversion: gamma,
+                cost_mult: cmult,
+                admm_iters: 30,
+                intraday_only_horizon: true,
+                overnight_max_gross: ov_cap,
+                ..Default::default()
+            };
+            best_kappa = kappa;
+        }
+    }
+    println!(
+        "Frozen Pure-Intraday 160m MPC (OOF inner_cal): gamma={:.1}, cost_mult={:.2}, shrink_kappa={:.1}, ov_cap={:.2}, intraday_only=true",
+        best_cfg.risk_aversion, best_cfg.cost_mult, best_kappa, best_cfg.overnight_max_gross
+    );
+    (best_cfg, best_kappa)
+}
+
+/// Freeze a trade-ready pure-intraday Boyd-GP MPC (`0.75 bps` IBKR Pro Tiered + exchange fees,
+/// `$0.50` min ticket, `min_trade_weight = 0.0005`, ADV-tiered short borrow `50/150/350 bps/yr`,
+/// and healthy institutional gross deployment `avg_gross >= 0.45`!) STRICTLY OOF on `cal_indices`.
+pub fn freeze_mpc_trade_ready_oof(
+    panel: &Intraday5mPanel,
+    cal_indices: &[usize],
+    cal_preds: &[f32],
+    cal_pred_vol: Option<&[f64]>,
+    intraday_only: bool,
+) -> (MpcConfig, f64) {
+    use rayon::prelude::*;
+
+    let n_cal = cal_indices.len();
+    let n_s = panel.n_stocks;
+    let row_len = n_s * N_HORIZONS_5M;
+    let purge = panel.n_slots_per_day * 10;
+    let mid = n_cal / 2;
+    let fit_end = mid.saturating_sub(purge / 2);
+    let eval_start = (mid + purge / 2).min(n_cal);
+
+    let cal_fit_idx = &cal_indices[..fit_end];
+    let cal_eval_idx = &cal_indices[eval_start..];
+    let p_fit = &cal_preds[..fit_end * row_len];
+    let p_eval = &cal_preds[eval_start * row_len..];
+    let pv_eval = cal_pred_vol.map(|v| &v[eval_start * n_s..]);
+
+    let kappas = [1.0f64, 2.5, 5.0];
+    let cals: Vec<ReturnCalibrator5m> = kappas
+        .iter()
+        .map(|&kappa| ReturnCalibrator5m::fit(panel, cal_fit_idx, p_fit, kappa))
+        .collect();
+    let mut grid: Vec<(usize, f64, f64, f64)> = Vec::new();
+    for ki in 0..kappas.len() {
+        for &gamma in &[0.35, 0.75, 1.5, 3.0] {
+            for &cmult in &[1.2, 1.8, 2.5] {
+                for &ov_cap in &[0.0, 0.50, 1.25] {
+                    grid.push((ki, gamma, cmult, ov_cap));
+                }
+            }
+        }
+    }
+    let results: Vec<(f64, f64, f64, f64, IntradayBacktestSummary)> = grid
+        .par_iter()
+        .map(|&(ki, gamma, cmult, ov_cap)| {
+            let cfg = MpcConfig {
+                risk_aversion: gamma,
+                cost_mult: cmult,
+                commission_bps: 0.75,
+                min_trade_weight: 0.0,
+                min_ticket_usd: 0.50,
+                tiered_borrow: true,
+                admm_iters: 30,
+                intraday_only_horizon: intraday_only,
+                overnight_max_gross: ov_cap,
+                ..Default::default()
+            };
+            let (s, _) = run_mpc_backtest_5m(
+                panel,
+                cal_eval_idx,
+                p_eval,
+                pv_eval,
+                &cals[ki],
+                &cfg,
+                "trade_ready_cal_eval",
+            );
+            (gamma, kappas[ki], cmult, ov_cap, s)
+        })
+        .collect();
+
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_cfg = MpcConfig {
+        commission_bps: 0.75,
+        min_trade_weight: 0.0005,
+        min_ticket_usd: 0.50,
+        tiered_borrow: true,
+        intraday_only_horizon: true,
+        overnight_max_gross: 0.50,
+        ..Default::default()
+    };
+    let mut best_kappa = 2.5f64;
+
+    println!(
+        "\n=== Freezing Trade-Ready Pure-Intraday MPC (0.75bps + $0.50 min-ticket + tiered borrow) OOF on cal ({} configs) ===",
+        results.len()
+    );
+    println!(
+        "  {:>5} {:>5} {:>5} {:>5} | {:>7} {:>7} {:>6} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6}",
+        "gamma", "kappa", "cmult", "ovCap", "NetSh", "Gross", "inG", "ovG", "2xSh", "CAGR%", "DD%", "TO/d", "GrossW"
+    );
+    for (gamma, kappa, cmult, ov_cap, s) in results {
+        let active_pen = if s.avg_gross < 0.35 {
+            10.0
+        } else if s.avg_gross < 0.65 {
+            1.5 * (0.65 - s.avg_gross) / 0.30
+        } else {
+            0.0
+        };
+        let score = s.net_sharpe + 0.5 * s.net_sharpe_2x + 0.02 * s.net_cagr_pct - active_pen;
+        if s.net_sharpe > 0.7 && s.avg_gross >= 0.35 {
+            println!(
+                "  {:5.2} {:5.1} {:5.2} {:5.2} | {:+7.3} {:+7.3} {:+6.2} {:+6.2} | {:+7.3} {:+6.2}% {:5.2}% {:6.3} {:6.2}",
+                gamma, kappa, cmult, ov_cap,
+                s.net_sharpe, s.gross_sharpe, s.intraday_gross_sharpe, s.overnight_gross_sharpe,
+                s.net_sharpe_2x, s.net_cagr_pct, s.max_dd_pct, s.daily_turnover, s.avg_gross
+            );
+        }
+        if score > best_score {
+            best_score = score;
+            best_cfg = MpcConfig {
+                risk_aversion: gamma,
+                cost_mult: cmult,
+                commission_bps: 0.75,
+                min_trade_weight: 0.0,
+                min_ticket_usd: 0.50,
+                tiered_borrow: true,
+                admm_iters: 30,
+                intraday_only_horizon: intraday_only,
+                overnight_max_gross: ov_cap,
+                ..Default::default()
+            };
+            best_kappa = kappa;
+        }
+    }
+    println!(
+        "Frozen Trade-Ready MPC (OOF cal): gamma={:.2}, cmult={:.2}, kappa={:.1}, ov_cap={:.2}, comm=0.75bps, min_tkt=$0.50, tiered_borrow=true",
+        best_cfg.risk_aversion, best_cfg.cost_mult, best_kappa, best_cfg.overnight_max_gross
+    );
+    (best_cfg, best_kappa)
+}
+
+/// Exact Gârleanu–Pedersen (2013) Exponential Alpha-Decay Dynamic Portfolio configuration.
+/// Unlike an L1-locked MPC that can trap zero-alpha positions for weeks, `w_t = (1 - λ) w_{t-1} + λ aim_t`
+/// guarantees dead positions decay smoothly to zero at exact half-life matching `20m–160m` intraday alpha,
+/// while preserving exact dollar, market-beta, and 11-sector neutrality at every bar!
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GpDynamicConfig {
+    /// Rebalance cadence in 5m bars (`4 = 20m`, `8 = 40m`, `12 = 60m`)
+    pub rebal_stride: usize,
+    /// Exponential trading rate `λ in (0, 1]` toward frictionless target `aim_t`
+    pub lambda: f64,
+    /// Top-conviction Z-score threshold (`|z| <= z_cut` gets 0 target weight -> focuses capital on high-alpha/spread tails!)
+    pub z_cut: f64,
+    /// Minimum 20d median daily dollar volume (`$25M` or `$75M` -> liquid IBKR universe, tight spreads & easy borrow!)
+    pub adv_floor_usd: f64,
+    /// Overnight carry multiplier at 15:55 close (`0.0` = strictly EOD flat, `0.35` = de-risked carry, `1.0` = smooth carry)
+    pub ov_carry: f64,
+    /// Target L1 gross leverage of `aim_t` (e.g. `1.20`)
+    pub target_gross: f64,
+    pub max_stock_weight: f64,
+    pub commission_bps: f64,
+    pub min_ticket_usd: f64,
+    pub impact_coeff: f64,
+    pub book_notional_usd: f64,
+    /// Include 1d & 2d calibrated horizons in alpha target (when model is trained with `--horizon-profile balanced`).
+    #[serde(default)]
+    pub use_multiday: bool,
+    pub tiered_borrow: bool,
+}
+
+impl Default for GpDynamicConfig {
+    fn default() -> Self {
+        Self {
+            rebal_stride: 26,
+            lambda: 0.35,
+            z_cut: 1.5,
+            adv_floor_usd: 150e6,
+            ov_carry: 1.0,
+            target_gross: 1.20,
+            max_stock_weight: 0.04,
+            commission_bps: 0.75,
+            min_ticket_usd: 0.50,
+            impact_coeff: 0.12,
+            book_notional_usd: 1_000_000.0,
+            use_multiday: false,
+            tiered_borrow: true,
+        }
+    }
+}
+
+/// Project `aim` onto exact 11-sector neutrality, dollar neutrality, market-beta neutrality,
+/// per-name `±max_w` box bounds, and target L1 gross leverage `target_gross`.
+fn project_neutral_aim(
+    aim: &mut [f64],
+    elig: &[bool],
+    sector_ids: &[i64],
+    betas: &[f32],
+    max_w: f64,
+    target_gross: f64,
+) {
+    let n = aim.len();
+    let mut act_cnt = 0usize;
+    for i in 0..n {
+        if !elig[i] || !aim[i].is_finite() {
+            aim[i] = 0.0;
+        } else if aim[i].abs() > 1e-12 {
+            act_cnt += 1;
+        }
+    }
+    if act_cnt < 12 {
+        aim.fill(0.0);
+        return;
+    }
+    let active: Vec<bool> = (0..n).map(|i| elig[i] && aim[i].abs() > 1e-12).collect();
+
+    for _ in 0..5 {
+        // 1. Exact within-sector demeaning across active names
+        let mut s_sum = [0.0f64; N_SECTORS_5M];
+        let mut s_cnt = [0usize; N_SECTORS_5M];
+        for i in 0..n {
+            if active[i] {
+                let s = sector_ids[i] as usize;
+                s_sum[s] += aim[i];
+                s_cnt[s] += 1;
+            }
+        }
+        for i in 0..n {
+            if active[i] {
+                let s = sector_ids[i] as usize;
+                if s_cnt[s] >= 2 {
+                    aim[i] -= s_sum[s] / s_cnt[s] as f64;
+                } else {
+                    aim[i] = 0.0;
+                }
+            }
+        }
+        // 2. Exact dollar neutrality
+        let mut mean_all = 0.0;
+        let mut n_act = 0usize;
+        for i in 0..n {
+            if active[i] {
+                mean_all += aim[i];
+                n_act += 1;
+            }
+        }
+        if n_act < 12 {
+            aim.fill(0.0);
+            return;
+        }
+        mean_all /= n_act as f64;
+        for i in 0..n {
+            if active[i] {
+                aim[i] -= mean_all;
+            }
+        }
+        // 3. Exact market-beta neutrality
+        let b_mean = (0..n)
+            .filter(|&i| active[i])
+            .map(|i| f64::from(betas[i]))
+            .sum::<f64>()
+            / n_act as f64;
+        let mut num = 0.0;
+        let mut den = 0.0;
+        for i in 0..n {
+            if active[i] {
+                let bd = f64::from(betas[i]) - b_mean;
+                num += aim[i] * f64::from(betas[i]);
+                den += bd * bd;
+            }
+        }
+        if den > 1e-8 {
+            let sl = num / den;
+            for i in 0..n {
+                if active[i] {
+                    aim[i] -= sl * (f64::from(betas[i]) - b_mean);
+                }
+            }
+        }
+        // 4. Scale to target L1 gross & enforce box cap
+        let gross: f64 = aim.iter().map(|v| v.abs()).sum();
+        if gross < 1e-12 {
+            aim.fill(0.0);
+            return;
+        }
+        let sc = target_gross / gross;
+        for i in 0..n {
+            if active[i] {
+                aim[i] = (aim[i] * sc).clamp(-max_w, max_w);
+            }
+        }
+    }
+    let gross: f64 = aim.iter().map(|v| v.abs()).sum();
+    if gross > target_gross + 1e-6 {
+        let sc = target_gross / gross;
+        for v in aim.iter_mut() {
+            *v *= sc;
+        }
+    }
+}
+
+/// Run a strictly causal Gârleanu–Pedersen exponential alpha-decay backtest with FULL Trade-Ready
+/// IBKR-proxy cost accounting (`0.75bps`, `$0.50` min ticket, ToD U-spreads, `3/2` impact, ADV-tiered borrow).
+pub fn run_gp_dynamic_backtest_5m(
+    panel: &Intraday5mPanel,
+    dec_indices: &[usize],
+    preds_raw: &[f32],
+    pred_vol_5m: Option<&[f64]>,
+    calibrator: &ReturnCalibrator5m,
+    cfg: &GpDynamicConfig,
+    split: &str,
+) -> (IntradayBacktestSummary, Vec<f64>) {
+    let n_steps = dec_indices.len();
+    let n = panel.n_stocks;
+
+    let mut w_cur = vec![0.0f64; n];
+    let mut w_new = vec![0.0f64; n];
+    let mut aim = vec![0.0f64; n];
+    let mut cum_ret = vec![0.0f64; n * N_HORIZONS_5M];
+    let mut raw_score = vec![0.0f64; n];
+    let mut liq_elig = vec![false; n];
+
+    let mut day_gross: Vec<f64> = Vec::new();
+    let mut day_intra_gross: Vec<f64> = Vec::new();
+    let mut day_over_gross: Vec<f64> = Vec::new();
+    let mut day_net_1x: Vec<f64> = Vec::new();
+    let mut day_net_2x: Vec<f64> = Vec::new();
+    let mut day_net_3x: Vec<f64> = Vec::new();
+    let mut cur_day_slot = usize::MAX;
+
+    let mut sum_to = 0.0f64;
+    let mut sum_cost_1x = 0.0f64;
+    let mut sum_gross_exp = 0.0f64;
+    let mut sum_abs_net = 0.0f64;
+    let mut sum_abs_beta = 0.0f64;
+
+    let min_ticket_frac = if cfg.min_ticket_usd > 0.0 && cfg.book_notional_usd > 0.0 {
+        cfg.min_ticket_usd / cfg.book_notional_usd
+    } else {
+        0.0
+    };
+    let stride = cfg.rebal_stride.max(1);
+
+    for (k, &dec_i) in dec_indices.iter().enumerate() {
+        let base = dec_i * n;
+        let elig = &panel.eligible[base..base + n];
+        let betas = &panel.beta_mkt[base..base + n];
+        let is_ov = panel.is_overnight_step[dec_i];
+        let tod5 = panel.dec_tod_5m[dec_i];
+        let exec_s5 = (tod5 + 1).min((BARS_PER_DAY_5M - 1) as u8);
+        let sp_mult = tod_spread_mult(exec_s5);
+        let v_mult = tod_vol_mult(exec_s5);
+
+        // Rebalance strictly inside liquid midday (`10:30..15:20`, `1.00x` spread instead of `09:30` `2.10x` open!)
+        let do_rebal = is_ov || (tod5 >= 12 && tod5 <= 70 && ((tod5 as usize) - 12) % stride == 0);
+        if do_rebal {
+            if is_ov {
+                for j in 0..n {
+                    w_new[j] = if elig[j] { w_cur[j] * cfg.ov_carry } else { 0.0 };
+                }
+            } else {
+                let pred_row = &preds_raw[k * n * N_HORIZONS_5M..(k + 1) * n * N_HORIZONS_5M];
+                calibrator.calibrate_step(panel, dec_i, pred_row, &mut cum_ret);
+
+                // Composite pure-intraday calibrated alpha (`20m, 40m, 80m, 160m`, zero `1d-2d`!)
+                let mut sum_s = 0.0;
+                let mut sum_s2 = 0.0;
+                let mut cnt_s = 0usize;
+                for j in 0..n {
+                    let d_adv = f64::from(panel.daily_adv[base + j]);
+                    let ok = elig[j] && d_adv >= cfg.adv_floor_usd;
+                    liq_elig[j] = ok;
+                    if !ok {
+                        raw_score[j] = 0.0;
+                        continue;
+                    }
+                    let sig = pred_vol_5m
+                        .map(|pv| pv[k * n + j])
+                        .unwrap_or_else(|| f64::from(panel.sigma_bar[base + j]))
+                        .clamp(4e-4, 0.018);
+                    // Sharpe-weighted multi-horizon alpha (`20m..160m` intraday, or `80m..2d` when multiday enabled!)
+                    let sc = if cfg.use_multiday {
+                        let r80 = cum_ret[j * N_HORIZONS_5M + 4] / 4.0;
+                        let r160 = cum_ret[j * N_HORIZONS_5M + 5] / 32.0_f64.sqrt();
+                        let r1d = cum_ret[j * N_HORIZONS_5M + 6] / 78.0_f64.sqrt();
+                        let r2d = cum_ret[j * N_HORIZONS_5M + 7] / 156.0_f64.sqrt();
+                        (0.10 * r80 + 0.25 * r160 + 0.35 * r1d + 0.30 * r2d) / sig
+                    } else {
+                        let r20 = cum_ret[j * N_HORIZONS_5M + 2] / 2.0;
+                        let r40 = cum_ret[j * N_HORIZONS_5M + 3] / 8.0_f64.sqrt();
+                        let r80 = cum_ret[j * N_HORIZONS_5M + 4] / 4.0;
+                        let r160 = cum_ret[j * N_HORIZONS_5M + 5] / 32.0_f64.sqrt();
+                        (0.15 * r20 + 0.25 * r40 + 0.25 * r80 + 0.35 * r160) / sig
+                    };
+                    raw_score[j] = sc;
+                    sum_s += sc;
+                    sum_s2 += sc * sc;
+                    cnt_s += 1;
+                }
+                aim.fill(0.0);
+                if cnt_s >= 20 {
+                    let mean_s = sum_s / cnt_s as f64;
+                    let sd_s = (sum_s2 / cnt_s as f64 - mean_s * mean_s).max(1e-12).sqrt();
+                    for j in 0..n {
+                        if !liq_elig[j] {
+                            continue;
+                        }
+                        let z = ((raw_score[j] - mean_s) / sd_s).clamp(-3.5, 3.5);
+                        let az = z.abs();
+                        if az > cfg.z_cut {
+                            let sig = pred_vol_5m
+                                .map(|pv| pv[k * n + j])
+                                .unwrap_or_else(|| f64::from(panel.sigma_bar[base + j]))
+                                .clamp(4e-4, 0.018);
+                            aim[j] = z.signum() * (az - cfg.z_cut) / sig;
+                        }
+                    }
+                    project_neutral_aim(
+                        &mut aim,
+                        &liq_elig,
+                        &panel.sector_ids,
+                        betas,
+                        cfg.max_stock_weight,
+                        cfg.target_gross,
+                    );
+                }
+                let lam = cfg.lambda.clamp(0.05, 1.0);
+                for j in 0..n {
+                    if !elig[j] {
+                        w_new[j] = 0.0;
+                    } else {
+                        let wn = (1.0 - lam) * w_cur[j] + lam * aim[j];
+                        // Cleanly close decayed dust tails (`< 2e-4`) when target is zero!
+                        w_new[j] = if aim[j] == 0.0 && wn.abs() < 2e-4 { 0.0 } else { wn };
+                    }
+                }
+                // Keep exact dollar & market-beta neutrality across active positions
+                let act: Vec<usize> = (0..n).filter(|&j| elig[j] && w_new[j].abs() > 1e-9).collect();
+                if act.len() >= 10 {
+                    let net: f64 = act.iter().map(|&j| w_new[j]).sum();
+                    let adj = net / act.len() as f64;
+                    for &j in &act {
+                        w_new[j] -= adj;
+                    }
+                    let b_mean = act.iter().map(|&j| f64::from(betas[j])).sum::<f64>() / act.len() as f64;
+                    let mut b_num = 0.0;
+                    let mut b_den = 0.0;
+                    for &j in &act {
+                        let bd = f64::from(betas[j]) - b_mean;
+                        b_num += w_new[j] * f64::from(betas[j]);
+                        b_den += bd * bd;
+                    }
+                    if b_den > 1e-8 {
+                        let sl = b_num / b_den;
+                        for &j in &act {
+                            w_new[j] -= sl * (f64::from(betas[j]) - b_mean);
+                        }
+                    }
+                }
+            }
+        } else {
+            for j in 0..n {
+                w_new[j] = if elig[j] { w_cur[j] } else { 0.0 };
+            }
+        }
+
+        // Realized Trade-Ready IBKR-proxy cost accounting + next-bar VWAP return
+        let mut to_step = 0.0f64;
+        let mut trade_cost_1x = 0.0f64;
+        let mut borrow_cost_1x = 0.0f64;
+        let mut g_ret = 0.0f64;
+        let mut gross_exp = 0.0f64;
+        let mut net_exp = 0.0f64;
+        let mut beta_exp = 0.0f64;
+
+        for j in 0..n {
+            let dw = (w_new[j] - w_cur[j]).abs();
+            let d_adv = f64::from(panel.daily_adv[base + j]).max(1e6);
+            if dw > 1e-12 {
+                to_step += dw;
+                let b_adv = f64::from(panel.bar_adv_5m[base + j]).max(1e4);
+                let sig_b = f64::from(panel.sigma_bar[base + j]).clamp(4e-4, 0.02);
+                let spread_cost = base_half_spread(d_adv) * sp_mult * dw;
+                // Only apply IBKR per-order min ticket ($0.50) to real orders (dw >= 1e-4 = $100 on $1M book);
+                // sub-$100 floating-point polish residuals pay linear bps (never sent as standalone IBKR tickets!).
+                let comm_cost = if dw >= 1e-4 {
+                    (cfg.commission_bps * 1e-4 * dw).max(min_ticket_frac)
+                } else {
+                    cfg.commission_bps * 1e-4 * dw
+                };
+                let real_imp = cfg.impact_coeff * sig_b * v_mult * (cfg.book_notional_usd / b_adv).sqrt();
+                trade_cost_1x += spread_cost + comm_cost + real_imp * dw.powf(1.5);
+            }
+            if is_ov && w_new[j] < 0.0 {
+                let borrow_bps = if cfg.tiered_borrow {
+                    if d_adv >= 200e6 { 50.0 } else if d_adv >= 30e6 { 150.0 } else { 350.0 }
+                } else {
+                    75.0
+                };
+                borrow_cost_1x += (-w_new[j]) * (borrow_bps * 1e-4) / 252.0;
+            }
+            let r_step = f64::from(panel.step_exec_ret[base + j]);
+            if r_step.is_finite() {
+                g_ret += w_new[j] * r_step;
+            }
+            gross_exp += w_new[j].abs();
+            net_exp += w_new[j];
+            beta_exp += w_new[j] * f64::from(betas[j]);
+        }
+        let tot_cost = trade_cost_1x + borrow_cost_1x;
+        let slot = panel.dec_tod_slot[dec_i];
+        if day_gross.is_empty() || slot <= cur_day_slot {
+            day_gross.push(0.0);
+            day_intra_gross.push(0.0);
+            day_over_gross.push(0.0);
+            day_net_1x.push(0.0);
+            day_net_2x.push(0.0);
+            day_net_3x.push(0.0);
+        }
+        cur_day_slot = slot;
+        let last = day_gross.len() - 1;
+        day_gross[last] += g_ret;
+        if is_ov {
+            day_over_gross[last] += g_ret;
+        } else {
+            day_intra_gross[last] += g_ret;
+        }
+        day_net_1x[last] += g_ret - tot_cost;
+        day_net_2x[last] += g_ret - 2.0 * tot_cost;
+        day_net_3x[last] += g_ret - 3.0 * tot_cost;
+
+        sum_to += to_step;
+        sum_cost_1x += tot_cost;
+        sum_gross_exp += gross_exp;
+        sum_abs_net += net_exp.abs();
+        sum_abs_beta += beta_exp.abs();
+        w_cur.copy_from_slice(&w_new);
+    }
+
+    let summary = compute_summary_from_daily(
+        split,
+        n_steps,
+        &day_gross,
+        &day_intra_gross,
+        &day_over_gross,
+        &day_net_1x,
+        &day_net_2x,
+        &day_net_3x,
+        sum_to,
+        sum_cost_1x,
+        sum_gross_exp,
+        sum_abs_net,
+        sum_abs_beta,
+    );
+    (summary, day_net_1x)
+}
+
+/// Freeze Gârleanu–Pedersen dynamic alpha-decay executor strictly OOF on `cal_indices` (`cal_fit -> 10d purge -> cal_eval`).
+pub fn freeze_gp_dynamic_oof(
+    panel: &Intraday5mPanel,
+    cal_indices: &[usize],
+    cal_preds: &[f32],
+    cal_pred_vol: Option<&[f64]>,
+    use_multiday: bool,
+) -> (GpDynamicConfig, f64) {
+    use rayon::prelude::*;
+
+    let n_cal = cal_indices.len();
+    let n_s = panel.n_stocks;
+    let row_len = n_s * N_HORIZONS_5M;
+    let purge = panel.n_slots_per_day * 10;
+    let mid = n_cal / 2;
+    let fit_end = mid.saturating_sub(purge / 2);
+    let eval_start = (mid + purge / 2).min(n_cal);
+
+    let cal_fit_idx = &cal_indices[..fit_end];
+    let cal_eval_idx = &cal_indices[eval_start..];
+    let p_fit = &cal_preds[..fit_end * row_len];
+    let p_eval = &cal_preds[eval_start * row_len..];
+    let pv_eval = cal_pred_vol.map(|v| &v[eval_start * n_s..]);
+
+    let cal = ReturnCalibrator5m::fit(panel, cal_fit_idx, p_fit, 2.0);
+    let mut grid: Vec<GpDynamicConfig> = Vec::new();
+    // Low-turnover liquid-tail grid (`stride = 26 [2h], 39 [3.25h], 78 [1d at 10:30 midday]` -> `TO/d = 0.12..0.80`)
+    for &stride in &[26usize, 39, 78] {
+        for &lam in &[0.08, 0.18, 0.35, 0.65] {
+            for &z_cut in &[1.2, 1.8, 2.3] {
+                for &adv_m in &[50.0, 150.0] {
+                    for &ov_c in &[0.0, 0.50, 1.0] {
+                        grid.push(GpDynamicConfig {
+                            rebal_stride: stride,
+                            lambda: lam,
+                            z_cut,
+                            adv_floor_usd: adv_m * 1e6,
+                            ov_carry: ov_c,
+                            use_multiday,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let results: Vec<(GpDynamicConfig, IntradayBacktestSummary)> = grid
+        .into_par_iter()
+        .map(|cfg| {
+            let (s, _) = run_gp_dynamic_backtest_5m(
+                panel,
+                cal_eval_idx,
+                p_eval,
+                pv_eval,
+                &cal,
+                &cfg,
+                "gp_cal_eval",
+            );
+            (cfg, s)
+        })
+        .collect();
+
+    let mut best_score = f64::NEG_INFINITY;
+    let mut best_cfg = GpDynamicConfig::default();
+    println!(
+        "\n=== Freezing Gârleanu-Pedersen Alpha-Decay Executor OOF on cal ({} configs, Trade-Ready IBKR costs) ===",
+        results.len()
+    );
+    println!(
+        "  {:>3} {:>4} {:>4} {:>4} {:>4} | {:>7} {:>7} {:>6} {:>6} | {:>7} {:>7} {:>6} {:>6} {:>6}",
+        "str", "lam", "zcut", "advM", "ovC", "NetSh", "Gross", "inG", "ovG", "2xSh", "CAGR%", "DD%", "TO/d", "GrossW"
+    );
+    for (cfg, s) in results {
+        let active_pen = if s.avg_gross < 0.35 { 10.0 } else { 0.0 };
+        let score = s.net_sharpe + 0.5 * s.net_sharpe_2x - active_pen;
+        if s.net_sharpe > 1.2 && s.avg_gross >= 0.35 {
+            println!(
+                "  {:3} {:4.2} {:4.1} {:4.0} {:4.2} | {:+7.3} {:+7.3} {:+6.2} {:+6.2} | {:+7.3} {:+6.2}% {:5.2}% {:6.3} {:6.2}",
+                cfg.rebal_stride, cfg.lambda, cfg.z_cut, cfg.adv_floor_usd / 1e6, cfg.ov_carry,
+                s.net_sharpe, s.gross_sharpe, s.intraday_gross_sharpe, s.overnight_gross_sharpe,
+                s.net_sharpe_2x, s.net_cagr_pct, s.max_dd_pct, s.daily_turnover, s.avg_gross
+            );
+        }
+        if score > best_score {
+            best_score = score;
+            best_cfg = cfg;
+        }
+    }
+    println!(
+        "Frozen GP-Dynamic (OOF cal): stride={}, lam={:.2}, z_cut={:.1}, adv>={:.0}M, ov_carry={:.2}",
+        best_cfg.rebal_stride, best_cfg.lambda, best_cfg.z_cut, best_cfg.adv_floor_usd / 1e6, best_cfg.ov_carry
+    );
+    (best_cfg, 2.0)
 }

@@ -5,9 +5,15 @@ pub mod backtest;
 pub mod baselines;
 pub mod dataset;
 pub mod dense_axial;
+pub mod eval_truth;
+pub mod mmap_store;
 pub mod model;
 pub mod mpc;
+pub mod ntp_mtp;
+pub mod pure_e2e;
 pub mod runner;
+pub mod swing_e2e;
+pub mod swing_hybrid;
 
 #[cfg(test)]
 mod tests {
@@ -156,7 +162,13 @@ mod tests {
     #[test]
     fn dense_axial_is_strictly_causal_and_differentiable_cpu() {
         let dev = Device::Cpu;
-        for latent_moe in [false, true] {
+        for (latent_moe, use_cross_stock, cross_stock_attn, hybrid_cross_stock) in [
+            (false, true, false, false),
+            (false, true, true, false),
+            (false, true, false, true),
+            (true, true, false, false),
+            (false, false, false, false),
+        ] {
             let cfg = DenseAxialConfig {
                 f_in: 16,
                 f_macro: 10,
@@ -171,6 +183,9 @@ mod tests {
                 dual_overnight: true,
                 latent_moe,
                 n_experts: 4,
+                use_cross_stock,
+                cross_stock_attn,
+                hybrid_cross_stock,
             };
             let vs = nn::VarStore::new(dev);
             let net = DenseAxialNet::new(&vs.root(), &cfg);
@@ -323,5 +338,141 @@ mod tests {
         };
         let (zsum, _) = run_mpc_backtest_5m(&panel, &panel.val_idx, &preds, None, &zero_cal, &cfg, "val");
         assert!(zsum.daily_turnover < 1e-9, "zero-alpha traded outside no-trade band: {}", zsum.daily_turnover);
+
+        // Pure-intraday `160m` horizon mode must trade intraday cleanly while maintaining neutrality & monotonic costs!
+        let intra_cfg = MpcConfig {
+            intraday_only_horizon: true,
+            ..Default::default()
+        };
+        let (isum, _) = run_mpc_backtest_5m(&panel, &panel.val_idx, &preds, None, &cal, &intra_cfg, "val");
+        assert!(isum.avg_gross > 0.05, "pure-intraday MPC failed to deploy: {}", isum.avg_gross);
+        assert!(isum.avg_abs_net < 1e-4, "pure-intraday dollar neutrality violated: {}", isum.avg_abs_net);
+        assert!(isum.avg_abs_beta < 1e-3, "pure-intraday beta neutrality violated: {}", isum.avg_abs_beta);
+        assert!(
+            isum.gross_sharpe >= isum.net_sharpe && isum.net_sharpe >= isum.net_sharpe_2x,
+            "pure-intraday cost stress not monotonic: gross={} net={} 2x={}",
+            isum.gross_sharpe, isum.net_sharpe, isum.net_sharpe_2x
+        );
+
+        // Session-bounded EOD-flat (`overnight_max_gross = 0.0`) must have EXACTLY zero overnight exposure!
+        let eod_cfg = MpcConfig {
+            intraday_only_horizon: true,
+            overnight_max_gross: 0.0,
+            ..Default::default()
+        };
+        let (esum, _) = run_mpc_backtest_5m(&panel, &panel.val_idx, &preds, None, &cal, &eod_cfg, "val");
+        assert!(esum.avg_gross > 0.03, "EOD-flat MPC failed to deploy intraday: {}", esum.avg_gross);
+        assert!(
+            esum.overnight_gross_sharpe.abs() < 1e-9,
+            "EOD-flat MPC leaked overnight exposure: ov_sharpe={}",
+            esum.overnight_gross_sharpe
+        );
+        assert!(esum.avg_abs_net < 1e-4, "EOD-flat dollar neutrality violated: {}", esum.avg_abs_net);
+        assert!(esum.avg_abs_beta < 1e-3, "EOD-flat beta neutrality violated: {}", esum.avg_abs_beta);
+        assert!(
+            esum.gross_sharpe >= esum.net_sharpe && esum.net_sharpe >= esum.net_sharpe_2x,
+            "EOD-flat cost stress not monotonic: gross={} net={} 2x={}",
+            esum.gross_sharpe, esum.net_sharpe, esum.net_sharpe_2x
+        );
+    }
+
+    #[test]
+    fn e2e_neural_portfolio_causality_margin_and_grad_check() {
+        use super::swing_e2e::{diff_e2e_wealth_loss, MacroRiskNet, NeuralPortfolioHead};
+        let dev = Device::Cpu;
+        tch::manual_seed(42);
+        let (b, l, n, f_in, f_mac, d) = (2i64, 10i64, 16i64, 24i64, 12i64, 32i64);
+        let mcfg = DenseAxialConfig {
+            f_in,
+            f_macro: f_mac,
+            n_sectors: 4,
+            seg_len: l,
+            warmup_bars: 2,
+            d_model: d,
+            n_heads: 2,
+            n_layers: 1,
+            n_latent_factors: 8,
+            dropout: 0.0,
+            dual_overnight: false,
+            latent_moe: false,
+            n_experts: 4,
+            use_cross_stock: true,
+            cross_stock_attn: false,
+            hybrid_cross_stock: true,
+        };
+        let vs = nn::VarStore::new(dev);
+        let root = vs.root();
+        let backbone = DenseAxialNet::new(&(&root / "bb"), &mcfg);
+        let mac_net = MacroRiskNet::new(&(&root / "mac"));
+        let policy = NeuralPortfolioHead::new(&(&root / "pol"), 2.4, 0.05);
+
+        let x = Tensor::randn([b, l, n, f_in], (Kind::Float, dev));
+        let mac = Tensor::randn([b, l, f_mac], (Kind::Float, dev));
+        let is_ov = Tensor::zeros([b, l], (Kind::Bool, dev));
+        let sec = Tensor::arange(n, (Kind::Int64, dev)).remainder(4).reshape([1, 1, n]).expand([b, l, n], false).contiguous();
+        let sec_oh = Tensor::arange(n, (Kind::Int64, dev)).remainder(4).reshape([1, 1, n]).one_hot(4).to_kind(Kind::Float);
+        let elig = Tensor::ones([b, l, n], (Kind::Bool, dev));
+        let econ = Tensor::randn([b, l, n, NeuralPortfolioHead::N_ECON], (Kind::Float, dev)) * 0.5;
+        let beta = Tensor::ones([b, l, n], (Kind::Float, dev));
+        let har5 = Tensor::full([b, l, MacroRiskNet::N_HAR], -1.8, (Kind::Float, dev))
+            + Tensor::randn([b, l, MacroRiskNet::N_HAR], (Kind::Float, dev)) * 0.1;
+        let str8 = Tensor::randn([b, l, MacroRiskNet::N_STRESS], (Kind::Float, dev)) * 0.3;
+
+        // 1. Forward + strict broker-physics stock cap & exact L==S dollar neutrality check
+        let out1 = backbone.forward(&x, &mac, &is_ov, &sec, &elig, false);
+        let pv1 = mac_net.forward(&har5, &str8);
+        let mu_a = &out1.mu_z + Tensor::randn_like(&out1.mu_z) * 0.5;
+        let mu_b = &out1.mu_z + Tensor::randn_like(&out1.mu_z) * 0.5;
+        let mu_std = Tensor::rand_like(&out1.mu_z) * 0.25;
+        let ret = Tensor::randn([b, l, n], (Kind::Float, dev)) * 0.02;
+        let spy = Tensor::randn([b, l], (Kind::Float, dev)) * 0.01;
+        let pol1 = policy.forward(&mu_a, &mu_b, &mu_std, &out1.pred_log_rv, &econ, &beta, &sec_oh, &pv1, &elig, false);
+        let max_w: f64 = f64::try_from(pol1.w_aim_stock.abs().max()).unwrap();
+        let max_g: f64 = f64::try_from(pol1.w_aim_stock.abs().sum_dim_intlist(-1, false, Kind::Float).max()).unwrap();
+        let max_net: f64 = f64::try_from(pol1.w_aim_stock.sum_dim_intlist(-1, false, Kind::Float).abs().max()).unwrap();
+        assert!(max_w <= 0.05 + 1e-5, "single-stock cap violated: {max_w}");
+        assert!(max_g <= 2.4 + 1e-4, "stock gross cap violated: {max_g}");
+        assert!(max_net <= 1e-3, "stock book L==S dollar neutrality violated: {max_net}");
+
+        // 2. Strict temporal causality proof for BOTH Backbone and Convex HAR-X MacroRiskNet!
+        let x2 = x.copy();
+        let mac2 = mac.copy();
+        let har2 = har5.copy();
+        let str2 = str8.copy();
+        let _ = x2.select(1, l - 1).fill_(9.0);
+        let _ = mac2.select(1, l - 1).fill_(-9.0);
+        let _ = har2.select(1, l - 1).fill_(-0.5);
+        let _ = str2.select(1, l - 1).fill_(3.0);
+        let out2 = backbone.forward(&x2, &mac2, &is_ov, &sec, &elig, false);
+        let pv2 = mac_net.forward(&har2, &str2);
+        let diff_bb: f64 = f64::try_from((out1.h_final.narrow(1, 0, l - 1) - out2.h_final.narrow(1, 0, l - 1)).abs().max()).unwrap();
+        let diff_mac: f64 = f64::try_from((pv1.narrow(1, 0, l - 1) - pv2.narrow(1, 0, l - 1)).abs().max()).unwrap();
+        assert!(diff_bb < 1e-5 && diff_mac < 1e-5, "CAUSALITY LEAK: diff_bb={diff_bb} diff_mac={diff_mac}");
+
+        // 3. Exact end-to-end backward pass through differentiable proximal-L1 IBKR wealth loss + QLIKE vol loss
+        let cr = Tensor::full([b, l, n], 2.5e-4, (Kind::Float, dev));
+        let ic = Tensor::full([b, l, n], 0.01, (Kind::Float, dev));
+        let bd = Tensor::full([b, l, n], 100e-4 / 252.0, (Kind::Float, dev));
+        let (loss, cagr, ash) = diff_e2e_wealth_loss(
+            &pol1.w_aim_stock, &pol1.target_beta, &pol1.alpha_stock, &pol1.delta_stock, &pol1.alpha_spy,
+            &pol1.sigma_alpha_target,
+            &elig, &ret, &spy, &beta, &cr, &ic, &bd,
+            2.0, 0.30, 0.30,
+        );
+        let l_q = ((&pv1 + 1.8) * 2.0).square().mean(Kind::Float);
+        let tot_loss = loss + l_q;
+        let lv = f64::try_from(&tot_loss).unwrap();
+        assert!(lv.is_finite() && cagr.is_finite() && ash.is_finite());
+        tot_loss.backward();
+        let mut grad_ok = 0usize;
+        for (name, p) in vs.variables() {
+            let g = p.grad();
+            if g.defined() {
+                let gn = f64::try_from(g.abs().sum(Kind::Float)).unwrap();
+                assert!(gn.is_finite(), "non-finite grad in {name}");
+                if gn > 0.0 { grad_ok += 1; }
+            }
+        }
+        assert!(grad_ok >= 15, "too few parameters received gradients: {grad_ok}");
     }
 }

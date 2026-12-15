@@ -20,18 +20,24 @@ use std::time::Instant;
 use tch::{nn, nn::OptimizerConfig, Device, Kind, Tensor};
 
 use super::backtest::evaluate_predictions_5m;
-use super::baselines::load_or_freeze_mpc_settings;
-use super::dataset::{GpuIntraday5mStore, Intraday5mPanel, HORIZONS_5M, N_HORIZONS_5M, N_PRIM_5M};
-use super::model::{
-    block_smoothness_loss, cs_icir_loss, qlike_vol_loss_5m, within_sector_icir_loss,
+use super::baselines::{load_or_freeze_mpc_settings, FrozenMpcSettings};
+use super::dataset::{GpuIntraday5mStore, Intraday5mPanel, HORIZONS_5M, N_HORIZONS_5M};
+use super::mmap_store::{AsyncMmapPrefetcher, MmapDenseBatcher, MmapIntraday5m};
+use super::mpc::{
+    freeze_gp_dynamic_oof, freeze_mpc_intraday_160m_oof, freeze_mpc_trade_ready_oof,
+    run_gp_dynamic_backtest_5m, run_mpc_backtest_5m, ReturnCalibrator5m,
 };
-use super::mpc::{run_mpc_backtest_5m, subsample_keeping_overnight, ReturnCalibrator5m};
 use super::runner::Eval5mMpcReport;
 use crate::torch::model::rope::RotaryEmbedding;
 use crate::torch::optim::muon::{Muon, MuonConfig, Orthogonalizer, StepKind};
 
-const LOSS_HW_INTRADAY: [f32; N_HORIZONS_5M] = [0.08, 0.12, 0.18, 0.22, 0.20, 0.14, 0.04, 0.02];
+/// Pure intraday microstructure horizons (`5m, 10m, 20m, 40m, 80m, 160m`, ZERO `1d/2d`!).
+const LOSS_HW_INTRADAY: [f32; N_HORIZONS_5M] = [0.08, 0.14, 0.20, 0.24, 0.20, 0.14, 0.0, 0.0];
 const LOSS_HW_BALANCED: [f32; N_HORIZONS_5M] = [0.05, 0.07, 0.10, 0.13, 0.15, 0.17, 0.18, 0.15];
+
+fn default_true() -> bool {
+    true
+}
 
 #[inline]
 fn rms_norm(x: &Tensor) -> Tensor {
@@ -73,23 +79,67 @@ fn linear_zero(path: nn::Path, inp: i64, out: i64, bias: bool) -> nn::Linear {
     )
 }
 
-fn sector_demean_3d(x: &Tensor, sector_ids: &Tensor, stock_mask: &Tensor, n_sectors: i64) -> Tensor {
-    // x: [M, N, D], sector_ids: [M, N], stock_mask: [M, N]
-    let kind = x.kind();
-    let m_f = stock_mask.unsqueeze(-1).to_kind(kind);
-    let onehot = sector_ids
-        .clamp(0, n_sectors - 1)
-        .one_hot(n_sectors)
-        .to_kind(kind)
-        * &m_f;
-    let sec_sum = onehot.transpose(1, 2).bmm(&(x * &m_f));
-    let sec_cnt = onehot
-        .sum_dim_intlist([1i64].as_slice(), false, Kind::Float)
-        .clamp_min(1.0)
-        .unsqueeze(-1)
-        .to_kind(kind);
-    let sec_mean = sec_sum / sec_cnt;
-    (x - onehot.bmm(&sec_mean)) * m_f
+struct CrossStockCache {
+    m_f: Tensor,         // [BL, N, 1] kind
+    onehot: Tensor,      // [BL, N, S] kind (masked)
+    onehot_t: Tensor,    // [BL, S, N] kind (masked)
+    sec_inv_cnt: Tensor, // [BL, S, 1] kind
+    liq_w_k: Tensor,     // [BL, N, 1] kind
+}
+
+impl CrossStockCache {
+    fn new(
+        sector_ids: &Tensor,
+        stock_mask: &Tensor,
+        liq_w_float: &Tensor,
+        n_sectors: i64,
+        kind: Kind,
+    ) -> Self {
+        let m_f = stock_mask.unsqueeze(-1).to_kind(kind);
+        let onehot = sector_ids
+            .clamp(0, n_sectors - 1)
+            .one_hot(n_sectors)
+            .to_kind(kind)
+            * &m_f;
+        let onehot_t = onehot.transpose(1, 2).contiguous();
+        let sec_inv_cnt = onehot
+            .sum_dim_intlist([1i64].as_slice(), false, Kind::Float)
+            .clamp_min(1.0)
+            .reciprocal()
+            .unsqueeze(-1)
+            .to_kind(kind);
+        let liq_w_k = if kind == Kind::Float {
+            liq_w_float.shallow_clone()
+        } else {
+            liq_w_float.to_kind(kind)
+        };
+        Self {
+            m_f,
+            onehot,
+            onehot_t,
+            sec_inv_cnt,
+            liq_w_k,
+        }
+    }
+
+    #[inline]
+    fn sector_demean(&self, x: &Tensor) -> Tensor {
+        let sec_mean = self.onehot_t.bmm(&(x * &self.m_f)) * &self.sec_inv_cnt;
+        (x - self.onehot.bmm(&sec_mean)) * &self.m_f
+    }
+
+    /// Exact within-sector dispersion-normalized Z-score (`rel_sec / sqrt(sec_var + 1e-4)`):
+    /// makes cross-sectional dislocations regime-invariant across low-vol and high-vol markets!
+    #[inline]
+    fn sector_zscore(&self, x: &Tensor) -> Tensor {
+        let rel = self.sector_demean(x);
+        let rel_sq = (&rel * &rel).to_kind(Kind::Float);
+        let oh_t_f = self.onehot_t.to_kind(Kind::Float);
+        let cnt_f = self.sec_inv_cnt.to_kind(Kind::Float);
+        let sec_var = oh_t_f.bmm(&rel_sq) * cnt_f; // [BL, S, D]
+        let sec_inv_std = (sec_var + 1e-4).rsqrt().clamp_max(20.0).to_kind(x.kind());
+        (rel * self.onehot.bmm(&sec_inv_std)) * &self.m_f
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -107,84 +157,259 @@ pub struct DenseAxialConfig {
     pub dual_overnight: bool,
     pub latent_moe: bool,
     pub n_experts: i64,
+    #[serde(default = "default_true")]
+    pub use_cross_stock: bool,
+    /// Use full all-to-all `N x N` Multi-Head QK-Norm Cross-Stock FlashAttention instead of K=24 latent clusters!
+    #[serde(default)]
+    pub cross_stock_attn: bool,
+    /// Hybrid Cross-Stock Block: Dispersion-Normalized Sector Z-Score + K=24 Liquidity-Leader Residual + Full 512x512 Cross-Stock FlashAttention!
+    #[serde(default)]
+    pub hybrid_cross_stock: bool,
 }
 
 /// Contemporaneous Full-Universe Cross-Stock Factor & Peer Block along `N` (`[B*L, N, D]`).
 /// Strictly causal at every individual bar `t`: zero cross-time leakage!
+/// Memory-bandwidth optimized: combines sector contrast, learned latent cluster residual, and
+/// liquidity-weighted leader spillover in ONE fused factor projection with ZERO FP32 full-tensor
+/// casts and ZERO `4D` concat copies (~4x less VRAM bandwidth than naive 4-branch concat!).
 struct AxialCrossStockBlock {
-    n_sectors: i64,
     clust_logits: nn::Linear,
     fac_val: nn::Linear,
     fac_up: nn::Linear,
     fac_dn: nn::Linear,
-    mix: nn::Linear,
+    mix_sec: nn::Linear,
+    mix_peer: nn::Linear,
     dropout: f64,
 }
 
 impl AxialCrossStockBlock {
-    fn new(path: nn::Path, d: i64, n_sectors: i64, n_factors: i64, dropout: f64) -> Self {
+    fn new(path: nn::Path, d: i64, n_factors: i64, dropout: f64) -> Self {
         let m = n_factors.max(8);
         Self {
-            n_sectors,
             clust_logits: linear_no_bias(&path / "clust_logits", d, m),
             fac_val: linear_no_bias(&path / "fac_val", d, d),
-            fac_up: linear_no_bias(&path / "fac_up", d, d * 2),
-            fac_dn: linear_no_bias(&path / "fac_dn", d * 2, d),
-            mix: linear_zero(&path / "mix", 4 * d, d, false),
+            // Jointly refines `[clust_mean, leader_state]` (`2D -> 2D -> D`) in tiny `[BL, K, D]` space!
+            fac_up: linear_no_bias(&path / "fac_up", 2 * d, 2 * d),
+            fac_dn: linear_no_bias(&path / "fac_dn", 2 * d, d),
+            mix_sec: linear_zero(&path / "mix_sec", d, d, false),
+            mix_peer: linear_zero(&path / "mix_peer", d, d, false),
             dropout,
         }
     }
 
     fn forward(
         &self,
-        x: &Tensor,          // [BL, N, D]
-        liq_weight: &Tensor, // [BL, N, 1]
-        sector_ids: &Tensor, // [BL, N]
-        stock_mask: &Tensor, // [BL, N]
+        x: &Tensor, // [BL, N, D]
+        cache: &CrossStockCache,
         train: bool,
     ) -> Tensor {
         let kind = x.kind();
-        let m_f = stock_mask.unsqueeze(-1).to_kind(kind);
-        let cnt = m_f.sum_dim_intlist([1i64].as_slice(), true, Kind::Float).clamp_min(1.0);
         let h = rms_norm(x);
-        let hf = h.to_kind(Kind::Float) * m_f.to_kind(Kind::Float);
-        let mu = hf.sum_dim_intlist([1i64].as_slice(), true, Kind::Float) / &cnt;
-        let diff = (&hf - &mu) * m_f.to_kind(Kind::Float);
-        let var = diff.square().sum_dim_intlist([1i64].as_slice(), true, Kind::Float) / &cnt;
-        let z_mkt = (diff * (var + 1e-4).rsqrt()).clamp(-5.0, 5.0).to_kind(kind);
+        // 1. Exact within-sector contrast (zero market + zero sector mean, BF16 bmm!)
+        let rel_sec = cache.sector_demean(&h);
 
-        let rel_sec = sector_demean_3d(&h, sector_ids, stock_mask, self.n_sectors);
-
+        // 2. Soft cluster memberships `[BL, N, K]` (tiny K=24 -> fast softmax)
         let c = linear_cast(&h, &self.clust_logits)
-            .to_kind(Kind::Float)
             .softmax(-1, Kind::Float)
             .to_kind(kind)
-            * &m_f; // [BL, N, K]
-        let c_sum = c
+            * &cache.m_f;
+        let c_inv = c
             .sum_dim_intlist([1i64].as_slice(), true, Kind::Float)
             .clamp_min(1e-3)
+            .reciprocal()
             .to_kind(kind);
-        let c_norm = &c / c_sum;
+        let c_liq = &c * &cache.liq_w_k;
+        let cl_inv = c_liq
+            .sum_dim_intlist([1i64].as_slice(), true, Kind::Float)
+            .clamp_min(1e-3)
+            .reciprocal()
+            .to_kind(kind);
 
-        let v = linear_cast(&h, &self.fac_val) * &m_f;
-        let clust_mean = c_norm.transpose(1, 2).bmm(&v);
-        let clust_refined = &clust_mean
+        // 3. Single value projection + joint cluster/leader contraction in tiny `[BL, K, D]` space!
+        let v = linear_cast(&h, &self.fac_val) * &cache.m_f;
+        let clust_mean = (&c * c_inv).transpose(1, 2).bmm(&v); // [BL, K, D]
+        let leader_state = (c_liq * cl_inv).transpose(1, 2).bmm(&v); // [BL, K, D]
+        let fac_in = Tensor::cat(&[&clust_mean, &leader_state], -1); // tiny [BL, K, 2D] (< 2 MB!)
+        let peer_target = &clust_mean
             + linear_cast(
-                &fused_kernels::relu_square(&linear_cast(&rms_norm(&clust_mean), &self.fac_up)),
+                &fused_kernels::relu_square(&linear_cast(&rms_norm(&fac_in), &self.fac_up)),
                 &self.fac_dn,
             );
-        let rel_cluster = (&v - c.bmm(&clust_refined)) * &m_f;
+        let rel_peer = (&v - c.bmm(&peer_target)) * &cache.m_f;
 
-        let c_liq = &c * liq_weight.to_kind(kind);
-        let cl_sum = c_liq
+        // 4. Separate `D->D` projections (ZERO 200 MB `cat` allocation!)
+        let delta = linear_cast(&rel_sec, &self.mix_sec) + linear_cast(&rel_peer, &self.mix_peer);
+        (x + delta.dropout(self.dropout, train)) * &cache.m_f
+    }
+}
+
+/// True All-to-All `N x N` Multi-Head QK-Norm Cross-Stock FlashAttention (`[B*L, H, N=512, hd]`).
+/// Combines exact zero-cost within-sector contrast (`mix_sec`) with full pairwise stock-to-stock
+/// FlashAttention across all 512 stocks at every individual 5m bar `t` (strictly causal in time!).
+/// Masked/delisted stocks have zeroed `k, v` (zero-value attention sinks -> 100% FlashAttention speed,
+/// zero mask allocation, 100% HIPGraph/CUDAGraph compatible!).
+struct AxialCrossStockAttnBlock {
+    n_heads: i64,
+    head_dim: i64,
+    qkv: nn::Linear,
+    attn_gate: nn::Linear,
+    o_proj: nn::Linear,
+    mix_sec: nn::Linear,
+    dropout: f64,
+}
+
+impl AxialCrossStockAttnBlock {
+    fn new(path: nn::Path, d: i64, n_heads: i64, dropout: f64) -> Self {
+        Self {
+            n_heads,
+            head_dim: d / n_heads,
+            qkv: linear_no_bias(&path / "cs_qkv", d, 3 * d),
+            attn_gate: linear_zero(&path / "cs_agate", d.min(16), n_heads, true),
+            o_proj: linear_zero(&path / "cs_oproj", d, d, false),
+            mix_sec: linear_zero(&path / "cs_msec", d, d, false),
+            dropout,
+        }
+    }
+
+    fn forward(&self, x: &Tensor, cache: &CrossStockCache, train: bool) -> Tensor {
+        let sz = x.size();
+        let (bl, n, d) = (sz[0], sz[1], sz[2]);
+        let h = rms_norm(x);
+        let rel_sec = cache.sector_demean(&h);
+
+        let qkv = linear_cast(&h, &self.qkv);
+        let parts = qkv.split_with_sizes([d, d, d], -1);
+        let m4 = cache.m_f.unsqueeze(2); // [BL, N, 1, 1]
+        let q = (rms_norm(&parts[0].reshape([bl, n, self.n_heads, self.head_dim])) * &m4)
+            .transpose(1, 2); // [BL, H, N, hd]
+        let k = (rms_norm(&parts[1].reshape([bl, n, self.n_heads, self.head_dim])) * &m4)
+            .transpose(1, 2); // [BL, H, N, hd]
+        let v = (parts[2].reshape([bl, n, self.n_heads, self.head_dim]) * &m4)
+            .transpose(1, 2); // [BL, H, N, hd]
+
+        let y = Tensor::scaled_dot_product_attention::<Tensor>(
+            &q, &k, &v, None, 0.0, false, None, false,
+        )
+        .transpose(1, 2); // [BL, N, H, hd]
+        let gate = (linear_cast(&h.narrow(2, 0, d.min(16)), &self.attn_gate).sigmoid() * 2.0)
+            .unsqueeze(-1);
+        let ctx = (y * gate).reshape([bl, n, d]);
+        let delta = linear_cast(&ctx, &self.o_proj) + linear_cast(&rel_sec, &self.mix_sec);
+        (x + delta.dropout(self.dropout, train)) * &cache.m_f
+    }
+}
+
+/// Hybrid Cross-Stock Block combining ALL THREE complementary institutional cross-sectional signals:
+///   1. Dispersion-normalized within-sector Z-score (`sector_zscore` -> regime-invariant stat-arb),
+///   2. K=24 liquidity-weighted leader-factor residual (`v - c @ peer_target` -> broad universe IC),
+///   3. Full `512 x 512` Multi-Head QK-Norm Cross-Stock FlashAttention (sharp pairwise lead-lag & liquid alpha!).
+struct AxialHybridCrossStockBlock {
+    n_heads: i64,
+    head_dim: i64,
+    clust_logits: nn::Linear,
+    fac_val: nn::Linear,
+    fac_up: nn::Linear,
+    fac_dn: nn::Linear,
+    qkv: nn::Linear,
+    attn_gate: nn::Linear,
+    o_proj: nn::Linear,
+    mix_sec: nn::Linear,
+    mix_peer: nn::Linear,
+    dropout: f64,
+}
+
+impl AxialHybridCrossStockBlock {
+    fn new(path: nn::Path, d: i64, n_heads: i64, n_factors: i64, dropout: f64) -> Self {
+        let m = n_factors.max(8);
+        Self {
+            n_heads,
+            head_dim: d / n_heads,
+            clust_logits: linear_no_bias(&path / "clust_logits", d, m),
+            fac_val: linear_no_bias(&path / "fac_val", d, d),
+            fac_up: linear_no_bias(&path / "fac_up", 2 * d, 2 * d),
+            fac_dn: linear_no_bias(&path / "fac_dn", 2 * d, d),
+            qkv: linear_no_bias(&path / "cs_qkv", d, 3 * d),
+            attn_gate: linear_zero(&path / "cs_agate", d.min(16), n_heads, true),
+            o_proj: linear_zero(&path / "cs_oproj", d, d, false),
+            mix_sec: linear_zero(&path / "mix_sec", d, d, false),
+            mix_peer: linear_zero(&path / "mix_peer", d, d, false),
+            dropout,
+        }
+    }
+
+    fn forward(&self, x: &Tensor, cache: &CrossStockCache, train: bool) -> Tensor {
+        let kind = x.kind();
+        let sz = x.size();
+        let (bl, n, d) = (sz[0], sz[1], sz[2]);
+        let h = rms_norm(x);
+
+        // 1. Regime-invariant dispersion-normalized within-sector Z-score
+        let rel_sec_z = cache.sector_zscore(&h);
+
+        // 2. K=24 liquidity-weighted leader-factor residual
+        let c = linear_cast(&h, &self.clust_logits)
+            .softmax(-1, Kind::Float)
+            .to_kind(kind)
+            * &cache.m_f;
+        let c_inv = c
             .sum_dim_intlist([1i64].as_slice(), true, Kind::Float)
             .clamp_min(1e-3)
+            .reciprocal()
             .to_kind(kind);
-        let leader_state = (c_liq / cl_sum).transpose(1, 2).bmm(&v);
-        let leader_spill = (c.bmm(&leader_state) - &v) * &m_f;
+        let c_liq = &c * &cache.liq_w_k;
+        let cl_inv = c_liq
+            .sum_dim_intlist([1i64].as_slice(), true, Kind::Float)
+            .clamp_min(1e-3)
+            .reciprocal()
+            .to_kind(kind);
+        let v_fac = linear_cast(&h, &self.fac_val) * &cache.m_f;
+        let clust_mean = (&c * c_inv).transpose(1, 2).bmm(&v_fac);
+        let leader_state = (c_liq * cl_inv).transpose(1, 2).bmm(&v_fac);
+        let fac_in = Tensor::cat(&[&clust_mean, &leader_state], -1);
+        let peer_target = &clust_mean
+            + linear_cast(
+                &fused_kernels::relu_square(&linear_cast(&rms_norm(&fac_in), &self.fac_up)),
+                &self.fac_dn,
+            );
+        let rel_peer = (&v_fac - c.bmm(&peer_target)) * &cache.m_f;
 
-        let combined = Tensor::cat(&[z_mkt, rel_sec, rel_cluster, leader_spill], -1);
-        (x + linear_cast(&combined, &self.mix).dropout(self.dropout, train)) * m_f
+        // 3. Full 512 x 512 Multi-Head QK-Norm Cross-Stock FlashAttention
+        let qkv = linear_cast(&h, &self.qkv);
+        let parts = qkv.split_with_sizes([d, d, d], -1);
+        let m4 = cache.m_f.unsqueeze(2);
+        let q = (rms_norm(&parts[0].reshape([bl, n, self.n_heads, self.head_dim])) * &m4)
+            .transpose(1, 2);
+        let k = (rms_norm(&parts[1].reshape([bl, n, self.n_heads, self.head_dim])) * &m4)
+            .transpose(1, 2);
+        let v = (parts[2].reshape([bl, n, self.n_heads, self.head_dim]) * &m4).transpose(1, 2);
+        let y = Tensor::scaled_dot_product_attention::<Tensor>(
+            &q, &k, &v, None, 0.0, false, None, false,
+        )
+        .transpose(1, 2);
+        let gate = (linear_cast(&h.narrow(2, 0, d.min(16)), &self.attn_gate).sigmoid() * 2.0)
+            .unsqueeze(-1);
+        let ctx = (y * gate).reshape([bl, n, d]);
+
+        let delta = linear_cast(&rel_sec_z, &self.mix_sec)
+            + linear_cast(&rel_peer, &self.mix_peer)
+            + linear_cast(&ctx, &self.o_proj);
+        (x + delta.dropout(self.dropout, train)) * &cache.m_f
+    }
+}
+
+enum CrossStockLayer {
+    LatentFactor(AxialCrossStockBlock),
+    FullAttn(AxialCrossStockAttnBlock),
+    Hybrid(AxialHybridCrossStockBlock),
+}
+
+impl CrossStockLayer {
+    fn forward(&self, x: &Tensor, cache: &CrossStockCache, train: bool) -> Tensor {
+        match self {
+            Self::LatentFactor(b) => b.forward(x, cache, train),
+            Self::FullAttn(b) => b.forward(x, cache, train),
+            Self::Hybrid(b) => b.forward(x, cache, train),
+        }
     }
 }
 
@@ -214,7 +439,7 @@ impl DenseFilmMlp {
         let fg = (fl[0].tanh() * 0.5 + 1.0).unsqueeze(1);
         let fb = fl[1].unsqueeze(1);
         let hm = rms_norm(x) * fg + fb;
-        let act = fused_kernels::relu_square(&linear_cast(&hm, &self.up)).dropout(self.dropout, train);
+        let act = fused_kernels::relu_square(&linear_cast(&hm, &self.up));
         x + linear_cast(&act, &self.dn).dropout(self.dropout, train)
     }
 }
@@ -326,7 +551,7 @@ struct AxialBlock {
     attn_gate: nn::Linear,
     o_proj: nn::Linear,
     val_lambda: Tensor,
-    cross_stock: AxialCrossStockBlock,
+    cross_stock: Option<CrossStockLayer>,
     ffn: AxialFfn,
     dropout: f64,
 }
@@ -354,13 +579,31 @@ impl AxialBlock {
             attn_gate: linear_zero(&path / "agate", d.min(16), nh, true),
             o_proj: linear_zero(&path / "o_proj", d, d, false),
             val_lambda: path.var("val_lambda", &[1], nn::Init::Const(0.25)),
-            cross_stock: AxialCrossStockBlock::new(
-                &path / "cross",
-                d,
-                cfg.n_sectors,
-                cfg.n_latent_factors,
-                cfg.dropout,
-            ),
+            cross_stock: cfg.use_cross_stock.then(|| {
+                if cfg.hybrid_cross_stock {
+                    CrossStockLayer::Hybrid(AxialHybridCrossStockBlock::new(
+                        &path / "cross_hyb",
+                        d,
+                        nh,
+                        cfg.n_latent_factors,
+                        cfg.dropout,
+                    ))
+                } else if cfg.cross_stock_attn {
+                    CrossStockLayer::FullAttn(AxialCrossStockAttnBlock::new(
+                        &path / "cross_attn",
+                        d,
+                        nh,
+                        cfg.dropout,
+                    ))
+                } else {
+                    CrossStockLayer::LatentFactor(AxialCrossStockBlock::new(
+                        &path / "cross",
+                        d,
+                        cfg.n_latent_factors,
+                        cfg.dropout,
+                    ))
+                }
+            }),
             ffn,
             dropout: cfg.dropout,
         }
@@ -369,14 +612,12 @@ impl AxialBlock {
     #[allow(clippy::too_many_arguments)]
     fn forward(
         &self,
-        h: &Tensor,           // [B, L, N, D]
-        x_macro_bl: &Tensor,  // [B*L, F_macro]
-        liq_w_bl: &Tensor,    // [B*L, N, 1]
-        sector_bl: &Tensor,   // [B*L, N]
-        mask_bl: &Tensor,     // [B*L, N]
-        cos: &Tensor,         // [L, hd/2]
-        sin: &Tensor,         // [L, hd/2]
-        v0: Option<&Tensor>,  // [B*N, L, H, hd]
+        h: &Tensor,          // [B, L, N, D]
+        x_macro_bl: &Tensor, // [B*L, F_macro]
+        cache: &CrossStockCache,
+        cos: &Tensor,        // [L, hd/2]
+        sin: &Tensor,        // [L, hd/2]
+        v0: Option<&Tensor>, // [B*N, L, H, hd]
         train: bool,
     ) -> (Tensor, Tensor) {
         let sz = h.size();
@@ -420,11 +661,14 @@ impl AxialBlock {
             .transpose(1, 2)
             .contiguous()
             .reshape([bl, n, d]);
-        let h_cs = self.cross_stock.forward(&h_bl, liq_w_bl, sector_bl, mask_bl, train);
+        let h_cs = if let Some(cs) = &self.cross_stock {
+            cs.forward(&h_bl, cache, train)
+        } else {
+            h_bl
+        };
 
         // 3. Feedforward (Dense Macro-FiLM ReLU^2 or Kimi LatentMoE): [B*L, N, D]
-        let m_f = mask_bl.unsqueeze(-1).to_kind(kind);
-        let h_out = (self.ffn.forward(&h_cs, x_macro_bl, train) * m_f).reshape([b, l, n, d]);
+        let h_out = (self.ffn.forward(&h_cs, x_macro_bl, train) * &cache.m_f).reshape([b, l, n, d]);
         (h_out, v_raw)
     }
 }
@@ -432,6 +676,7 @@ impl AxialBlock {
 pub struct DenseAxialOutput {
     pub mu_z: Tensor,        // [B, L, N, H] f32
     pub pred_log_rv: Tensor, // [B, L, N, H] f32
+    pub h_final: Tensor,     // [B, L, N, D] bf16 (final RMS-normed spatiotemporal representation)
 }
 
 pub struct DenseAxialNet {
@@ -512,8 +757,18 @@ impl DenseAxialNet {
             fwd += 2.0 * tok * d * (4.0 * d);
             // Temporal Causal Flash SDPA (~half of L^2 due to causal mask, still counted as full 2*2*L^2*hd standard convention)
             fwd += 4.0 * (b_seq * n) as f64 * nh * (l as f64) * (l as f64) * hd;
-            // Cross-stock Factor Block (fac_val, mix 4d->d, clust)
-            fwd += 2.0 * tok * (d * d + 4.0 * d * d + 2.0 * d * lf);
+            // Cross-stock Factor, Full N x N FlashAttention, or Hybrid Block
+            if self.cfg.use_cross_stock {
+                if self.cfg.hybrid_cross_stock {
+                    fwd += 2.0 * tok * (d * d + 2.0 * d * d + 2.0 * d * lf + d * 4.0 * d);
+                    fwd += 4.0 * (b_seq * l) as f64 * nh * (n as f64) * (n as f64) * hd;
+                } else if self.cfg.cross_stock_attn {
+                    fwd += 2.0 * tok * d * (5.0 * d); // qkv + o_proj + mix_sec
+                    fwd += 4.0 * (b_seq * l) as f64 * nh * (n as f64) * (n as f64) * hd;
+                } else {
+                    fwd += 2.0 * tok * (d * d + 2.0 * d * d + 2.0 * d * lf);
+                }
+            }
             // FFN
             if self.cfg.latent_moe {
                 let dl = d * 0.5;
@@ -545,13 +800,19 @@ impl DenseAxialNet {
         let macro_bl = x_macro.reshape([bl, self.cfg.f_macro]);
         let sec_bl = sector_ids.reshape([bl, n]);
         let mask_bl = stock_mask.reshape([bl, n]);
-        let m_f = mask_bl.unsqueeze(-1).to_kind(kind);
 
-        // 1. Wide contemporaneous sector-demeaned representation
-        let x_sec = sector_demean_3d(&x_bl, &sec_bl, &mask_bl, self.cfg.n_sectors);
-        let x_wide = Tensor::cat(&[&x_bl, &x_sec], -1) * &m_f; // [BL, N, 2*F_in]
-        let x_wide_f = x_wide.to_kind(Kind::Float);
-        let wide_mu = x_wide_f.linear(&self.wide_mu.ws, self.wide_mu.bs.as_ref());
+        // Precompute masks, sector one-hot & inverse counts, and causal liquidity weights ONCE across all layers!
+        let liq_w_bl = if f_in >= 49 {
+            (x_bl.select(-1, 48).to_kind(Kind::Float) * 1.5).sigmoid().unsqueeze(-1)
+        } else {
+            Tensor::full([bl, n, 1], 0.5, (Kind::Float, x_in.device()))
+        };
+        let cache = CrossStockCache::new(&sec_bl, &mask_bl, &liq_w_bl, self.cfg.n_sectors, kind);
+
+        // 1. Wide contemporaneous sector-demeaned representation (BF16 GEMM -> tiny FP32 output!)
+        let x_sec = cache.sector_demean(&x_bl);
+        let x_wide = Tensor::cat(&[&x_bl, &x_sec], -1) * &cache.m_f; // [BL, N, 2*F_in] bf16
+        let wide_mu = linear_cast(&x_wide, &self.wide_mu);
 
         // 2. Deep stem + Sector Embed + Macro FiLM + Causal Smear Gate along `L`
         let sec_e = self
@@ -563,7 +824,7 @@ impl DenseAxialNet {
         let fl = linear_cast(&linear_cast(&macro_bl, &self.stem_film1).silu(), &self.stem_film2).chunk(2, -1);
         let fg = (fl[0].tanh() * 0.5 + 1.0).unsqueeze(1);
         let fb = fl[1].unsqueeze(1);
-        let mut h = ((linear_cast(&x_wide, &self.deep_in).silu() + sec_e) * fg + fb) * &m_f;
+        let mut h = ((linear_cast(&x_wide, &self.deep_in).silu() + sec_e) * fg + fb) * &cache.m_f;
         let mut h4 = h.reshape([b, l, n, d]);
         if l > 1 {
             let g_in = h4.narrow(1, 1, l - 1).narrow(3, 0, d.min(16));
@@ -571,16 +832,10 @@ impl DenseAxialNet {
             let h_rest = h4.narrow(1, 1, l - 1) + sg * h4.narrow(1, 0, l - 1);
             h4 = Tensor::cat(&[h4.narrow(1, 0, 1), h_rest], 1);
         }
-        h = rms_norm(&h4.reshape([bl, n, d])) * &m_f;
+        h = rms_norm(&h4.reshape([bl, n, d])) * &cache.m_f;
         let mut h_cur = h.reshape([b, l, n, d]);
         let x0 = h_cur.shallow_clone();
 
-        // Causal liquidity weight from `log_adv_cs` (col 48 when f_in >= 49)
-        let liq_w_bl = if f_in >= 49 {
-            (x_bl.select(-1, 48).to_kind(Kind::Float) * 1.5).sigmoid().unsqueeze(-1)
-        } else {
-            Tensor::full([bl, n, 1], 0.5, (Kind::Float, x_in.device()))
-        };
         let cos = if kind == Kind::BFloat16 {
             self.rope_cos.narrow(0, 0, l)
         } else {
@@ -601,9 +856,7 @@ impl DenseAxialNet {
             let (next_h, v_out) = blk.forward(
                 &h_cur,
                 &macro_bl,
-                &liq_w_bl,
-                &sec_bl,
-                &mask_bl,
+                &cache,
                 &cos,
                 &sin,
                 v0.as_ref(),
@@ -615,27 +868,27 @@ impl DenseAxialNet {
             h_cur = next_h;
         }
 
-        // 4. FP32 Residual Output Heads at EVERY bar `t = 0..L-1`
-        let hf = rms_norm(&h_cur.reshape([bl, n, d])).to_kind(Kind::Float);
-        let dh = hf
-            .linear(&self.deep_mu_h.ws, self.deep_mu_h.bs.as_ref())
+        // 4. BF16 Residual Output Heads -> cast ONLY tiny `[BL, N, 8]` logits to FP32!
+        let hn = rms_norm(&h_cur.reshape([bl, n, d]));
+        let dh = linear_cast(&hn, &self.deep_mu_h)
             .silu()
             .dropout(self.cfg.dropout, train);
-        let mu_intra = &wide_mu + dh.linear(&self.deep_mu_o.ws, self.deep_mu_o.bs.as_ref());
+        let mu_intra = (&wide_mu + linear_cast(&dh, &self.deep_mu_o)).to_kind(Kind::Float);
         let mu_bl = if let (Some(w_ov), Some(d_ov)) = (&self.wide_mu_over, &self.deep_mu_o_over) {
             let ov = is_overnight.reshape([bl, 1, 1]).to_kind(Kind::Float);
-            let mu_ov = x_wide_f.linear(&w_ov.ws, w_ov.bs.as_ref()) + dh.linear(&d_ov.ws, d_ov.bs.as_ref());
+            let mu_ov = (linear_cast(&x_wide, w_ov) + linear_cast(&dh, d_ov)).to_kind(Kind::Float);
             &mu_intra * (1.0 - &ov) + mu_ov * ov
         } else {
             mu_intra
         };
-        let vh = hf.linear(&self.vol_h.ws, self.vol_h.bs.as_ref()).silu();
-        let lrv_bl = (vh.linear(&self.vol_o.ws, self.vol_o.bs.as_ref()) / 2.5).tanh() * 2.5;
+        let vh = linear_cast(&hn, &self.vol_h).silu();
+        let lrv_bl = (linear_cast(&vh, &self.vol_o).to_kind(Kind::Float) / 2.5).tanh() * 2.5;
 
         let nh = N_HORIZONS_5M as i64;
         DenseAxialOutput {
             mu_z: mu_bl.reshape([b, l, n, nh]),
             pred_log_rv: lrv_bl.reshape([b, l, n, nh]),
+            h_final: hn.reshape([b, l, n, d]),
         }
     }
 }
@@ -658,23 +911,23 @@ pub struct DenseAxialTrainArgs {
     pub start_year: i32,
     #[arg(long, default_value_os_t = PathBuf::from(shared::paths::DATA_PATH).join("intraday_5m_native_N512.cache"))]
     pub cache_path: PathBuf,
-    #[arg(long, default_value_os_t = PathBuf::from(shared::paths::TRAINING_PATH).join("intraday_5m_frozen_mpc.json"))]
+    #[arg(long, default_value_os_t = PathBuf::from(shared::paths::TRAINING_PATH).join("intraday_5m_frozen_mpc_160m.json"))]
     pub mpc_settings_path: PathBuf,
-    #[arg(long, default_value_t = 2)]
+    #[arg(long, default_value_t = 8)]
     pub n_seq: i64,
-    #[arg(long, default_value_t = 64)]
+    #[arg(long, default_value_t = 32)]
     pub seg_len: i64,
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 8)]
     pub warmup_bars: i64,
-    #[arg(long, default_value_t = 256)]
+    #[arg(long, default_value_t = 192)]
     pub d_model: i64,
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 3)]
     pub n_heads: i64,
-    #[arg(long, default_value_t = 4)]
+    #[arg(long, default_value_t = 3)]
     pub n_layers: usize,
     #[arg(long, default_value_t = 24)]
     pub n_latent_factors: i64,
-    #[arg(long, default_value_t = 0.25)]
+    #[arg(long, default_value_t = 0.35)]
     pub dropout: f64,
     #[arg(long, default_value_t = 2500)]
     pub steps: usize,
@@ -682,17 +935,17 @@ pub struct DenseAxialTrainArgs {
     pub eval_every: usize,
     #[arg(long, default_value_t = 6)]
     pub patience: usize,
-    #[arg(long, default_value_t = 6.0e-4)]
+    #[arg(long, default_value_t = 5.0e-4)]
     pub lr: f64,
-    #[arg(long, default_value_t = 5.0e-3)]
+    #[arg(long, default_value_t = 3.0e-3)]
     pub muon_lr: f64,
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
     pub use_muon: bool,
-    #[arg(long, default_value_t = 0.12)]
+    #[arg(long, default_value_t = 0.18)]
     pub weight_decay: f64,
     #[arg(long, default_value_t = 0.05)]
     pub feat_noise: f64,
-    #[arg(long, default_value_t = 0.10)]
+    #[arg(long, default_value_t = 0.15)]
     pub feat_drop: f64,
     #[arg(long, default_value_t = 0.50)]
     pub icir_weight: f64,
@@ -702,7 +955,7 @@ pub struct DenseAxialTrainArgs {
     pub w_cs_ic: f64,
     #[arg(long, default_value_t = 0.25)]
     pub w_huber: f64,
-    #[arg(long, default_value_t = 0.10)]
+    #[arg(long, default_value_t = 0.14)]
     pub w_smooth: f64,
     #[arg(long, default_value_t = 0.25)]
     pub w_vol: f64,
@@ -710,6 +963,15 @@ pub struct DenseAxialTrainArgs {
     pub horizon_profile: String,
     #[arg(long, default_value_t = 0.0)]
     pub liq_loss_weight: f64,
+    /// Cost-aware tradability blend `w_i = (1 - tw) + tw * (sigma_bar / half_spread)` in `[0.0, 1.0]`.
+    #[arg(long, default_value_t = 0.0)]
+    pub tradability_weight: f64,
+    /// Mask out training targets (t, h) whose forward window crosses the 16:00 close into the overnight gap!
+    #[arg(long, default_value_t = false)]
+    pub same_session_targets: bool,
+    /// Enable HIPGraph / CUDAGraph capture of fwd+loss+bwd+clip and NorMuon optimizer step!
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub use_cuda_graphs: bool,
     #[arg(long, default_value_t = 0.992)]
     pub ema_decay: f64,
     #[arg(long, default_value_t = 20261205)]
@@ -720,6 +982,27 @@ pub struct DenseAxialTrainArgs {
     pub latent_moe: bool,
     #[arg(long, default_value_t = 8)]
     pub n_experts: i64,
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub use_cross_stock: bool,
+    /// Use full all-to-all N x N Multi-Head QK-Norm Cross-Stock FlashAttention instead of K=24 latent clusters!
+    #[arg(long, default_value_t = false)]
+    pub cross_stock_attn: bool,
+    /// Hybrid Cross-Stock Block: Sector Dispersion Z-Score + K=24 Leader Residual + Full 512x512 Cross-Stock FlashAttention!
+    #[arg(long, default_value_t = false)]
+    pub hybrid_cross_stock: bool,
+    /// Weight of end-to-end differentiable cost- & sector-neutral net-Sharpe portfolio loss (`0.0` = off).
+    #[arg(long, default_value_t = 0.0)]
+    pub w_port: f64,
+    /// Spread/turnover cost multiplier inside `diff_net_sharpe_loss` (higher = smoother lower-turnover alpha).
+    #[arg(long, default_value_t = 1.5)]
+    pub port_cost_mult: f64,
+    /// Optional expanding-window walk-forward calendar year (e.g. 2022..2026); trains strictly `< (Y-1) - 14d`,
+    /// calibrates & early-stops strictly on `Y-1`, and evaluates OOS on full calendar year `Y`!
+    #[arg(long)]
+    pub wf_eval_year: Option<i32>,
+    /// Use trade-ready IBKR-proxy OOF MPC (`0.75 bps`, `$0.50` min ticket, tiered borrow, healthy gross >= 0.45).
+    #[arg(long, default_value_t = false)]
+    pub trade_ready_mpc: bool,
 }
 
 #[derive(Clone, Debug, Args)]
@@ -740,8 +1023,20 @@ pub struct DenseAxialEvalArgs {
     pub start_year: i32,
     #[arg(long, default_value_os_t = PathBuf::from(shared::paths::DATA_PATH).join("intraday_5m_native_N512.cache"))]
     pub cache_path: PathBuf,
-    #[arg(long, default_value_os_t = PathBuf::from(shared::paths::TRAINING_PATH).join("intraday_5m_frozen_mpc.json"))]
+    #[arg(long, default_value_os_t = PathBuf::from(shared::paths::TRAINING_PATH).join("intraday_5m_frozen_mpc_160m.json"))]
     pub mpc_settings_path: PathBuf,
+    /// Optional: freeze pure-intraday `160m` MPC settings strictly OOF on unseen `inner_cal` and save to this path.
+    #[arg(long)]
+    pub freeze_mpc_out: Option<PathBuf>,
+    /// Freeze trade-ready IBKR-proxy MPC (`0.75bps`, `$0.50` min ticket, tiered borrow, healthy gross >= 0.45).
+    #[arg(long, default_value_t = false)]
+    pub trade_ready_mpc: bool,
+    /// Evaluate using the exact Gârleanu-Pedersen exponential alpha-decay dynamic executor (zero zombie lock-in!).
+    #[arg(long, default_value_t = false)]
+    pub gp_dynamic: bool,
+    /// Optional walk-forward calendar year (e.g. 2022..2026) for OOF cal on `Y-1` -> OOS eval on `Y`.
+    #[arg(long)]
+    pub wf_eval_year: Option<i32>,
     #[arg(long, default_value = "val")]
     pub split: String,
     #[arg(long)]
@@ -765,9 +1060,9 @@ fn gpu_device() -> Result<Device> {
     }
 }
 
-/// Sliding-window strictly causal inference over any contiguous decision slice `dec_indices`!
-/// Uses `seg_len` windows advancing by `step = seg_len - warmup_bars` so every target bar receives
-/// >= `warmup_bars` of exact causal history at ~15x higher throughput than single-bar inference!
+/// Sliding-window strictly causal inference over ANY decision slice `dec_indices` (contiguous OR chunked!).
+/// Splits `dec_indices` into maximal contiguous runs first so non-contiguous chunk boundaries NEVER
+/// bleed across segments, then slides `seg_len` windows by `stride = seg_len - warmup_bars`.
 pub fn predict_split_dense(
     model: &DenseAxialNet,
     store: &GpuIntraday5mStore,
@@ -788,28 +1083,32 @@ pub fn predict_split_dense(
     let wb = (warmup_bars as usize).min(sl - 1);
     let stride = (sl - wb).max(1);
 
-    // Build sliding window plans `(out_start_pos, out_len, window_dec_ids)`
+    // Split `dec_indices` into maximal contiguous runs `[run_start..run_end)` first!
     let mut windows: Vec<(usize, usize, Vec<i64>)> = Vec::new();
-    let mut pos = 0usize;
-    while pos < n_t {
-        let take = stride.min(n_t - pos);
-        let end_pos = pos + take; // exclusive
-        let end_dec = dec_indices[end_pos - 1];
-        let mut win_ids = vec![0i64; sl];
-        // Fill the `sl` bars ending at `end_dec` strictly causally (uses contiguous preceding history
-        // directly from the panel, clamped at 0 at the very start of the dataset!).
-        for j in 0..sl {
-            let back = sl - 1 - j;
-            win_ids[j] = end_dec.saturating_sub(back) as i64;
+    let mut run_start = 0usize;
+    while run_start < n_t {
+        let mut run_end = run_start + 1;
+        while run_end < n_t && dec_indices[run_end] == dec_indices[run_end - 1] + 1 {
+            run_end += 1;
         }
-        // Check if `dec_indices[pos..end_pos]` are contiguous (always true for val_idx, test_idx, inner_cal_idx!).
-        // If `dec_indices` is subsampled, handle cleanly by verifying `win_ids[sl - take + k] == dec_indices[pos + k]`.
-        windows.push((pos, take, win_ids));
-        pos = end_pos;
+        let mut pos = run_start;
+        while pos < run_end {
+            let take = stride.min(run_end - pos);
+            let end_pos = pos + take; // exclusive, guaranteed contiguous in `run_start..run_end`!
+            let end_dec = dec_indices[end_pos - 1];
+            let mut win_ids = vec![0i64; sl];
+            for j in 0..sl {
+                let back = sl - 1 - j;
+                win_ids[j] = end_dec.saturating_sub(back) as i64;
+            }
+            windows.push((pos, take, win_ids));
+            pos = end_pos;
+        }
+        run_start = run_end;
     }
 
     tch::no_grad(|| {
-        let batch_wins = 4usize;
+        let batch_wins = 8usize;
         for chunk in windows.chunks(batch_wins) {
             let bs = chunk.len() as i64;
             let mut flat_ids: Vec<i64> = Vec::with_capacity(chunk.len() * sl);
@@ -824,6 +1123,80 @@ pub fn predict_split_dense(
                 &batch.is_overnight,
                 &batch.sector_ids,
                 &batch.stock_mask,
+                false,
+            );
+            let mu_cpu: Vec<f32> = Vec::try_from(out.mu_z.to_device(Device::Cpu).reshape([-1])).unwrap();
+            let lv_cpu: Vec<f32> = Vec::try_from(out.pred_log_rv.to_device(Device::Cpu).reshape([-1])).unwrap();
+            for (bi, &(out_pos, take, _)) in chunk.iter().enumerate() {
+                let win_off = (bi * sl + (sl - take)) * row_len;
+                let dst_off = out_pos * row_len;
+                pred_mu[dst_off..dst_off + take * row_len]
+                    .copy_from_slice(&mu_cpu[win_off..win_off + take * row_len]);
+                pred_lrv[dst_off..dst_off + take * row_len]
+                    .copy_from_slice(&lv_cpu[win_off..win_off + take * row_len]);
+            }
+        }
+    });
+    (pred_mu, pred_lrv)
+}
+
+/// Zero-copy mmap sliding-window inference (`~0.05 GB` VRAM, ~16x throughput!).
+pub fn predict_split_mmap(
+    model: &DenseAxialNet,
+    store: &MmapIntraday5m,
+    device: Device,
+    dec_indices: &[usize],
+    seg_len: i64,
+    warmup_bars: i64,
+) -> (Vec<f32>, Vec<f32>) {
+    let n_t = dec_indices.len();
+    let n_s = store.hdr.n_stocks;
+    let nh = N_HORIZONS_5M;
+    let row_len = n_s * nh;
+    let mut pred_mu = vec![0.0f32; n_t * row_len];
+    let mut pred_lrv = vec![0.0f32; n_t * row_len];
+    if n_t == 0 {
+        return (pred_mu, pred_lrv);
+    }
+    let sl = seg_len.max(4) as usize;
+    let wb = (warmup_bars as usize).min(sl - 1);
+    let stride = (sl - wb).max(1);
+
+    let mut windows: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+    let mut run_start = 0usize;
+    while run_start < n_t {
+        let mut run_end = run_start + 1;
+        while run_end < n_t && dec_indices[run_end] == dec_indices[run_end - 1] + 1 {
+            run_end += 1;
+        }
+        let mut pos = run_start;
+        while pos < run_end {
+            let take = stride.min(run_end - pos);
+            let end_pos = pos + take;
+            let end_dec = dec_indices[end_pos - 1];
+            let mut win_ids = vec![0usize; sl];
+            for j in 0..sl {
+                let back = sl - 1 - j;
+                win_ids[j] = end_dec.saturating_sub(back);
+            }
+            windows.push((pos, take, win_ids));
+            pos = end_pos;
+        }
+        run_start = run_end;
+    }
+
+    let batch_wins = 16usize;
+    let mut batcher = MmapDenseBatcher::new(store, device, batch_wins as i64, sl as i64);
+    tch::no_grad(|| {
+        for chunk in windows.chunks(batch_wins) {
+            let refs: Vec<&[usize]> = chunk.iter().map(|(_, _, w)| w.as_slice()).collect();
+            batcher.fill_explicit_windows(store, &refs);
+            let out = model.forward(
+                &batcher.x_in,
+                &batcher.x_macro,
+                &batcher.is_overnight,
+                &batcher.sector_ids,
+                &batcher.stock_mask,
                 false,
             );
             let mu_cpu: Vec<f32> = Vec::try_from(out.mu_z.to_device(Device::Cpu).reshape([-1])).unwrap();
@@ -856,31 +1229,295 @@ fn extract_pred_vol_dense(panel: &Intraday5mPanel, dec_indices: &[usize], log_rv
     out
 }
 
+/// Segment-clustered differentiable Cross-Sectional IC + ICIR loss over `[B_seq, sup_bars, N, H]`:
+/// averages per-bar IC inside each contiguous segment FIRST (`[B_seq, H]`), then computes `mean / std`
+/// strictly across the `B_seq` independent segments (exact differentiable mirror of daily-clustered ICIR!).
+pub(super) fn seg_cs_icir_loss(
+    pred: &Tensor,                 // [B_seq * sup, N, H]
+    target: &Tensor,               // [B_seq * sup, N, H]
+    mask: &Tensor,                 // [B_seq * sup, N, H] bool
+    n_seq: i64,
+    sup_bars: i64,
+    hw_norm_1d: &Tensor,           // [H] pre-normalized GPU tensor (zero CPU->GPU copy for CUDA/HIP graph!)
+    icir_weight: f64,
+    stock_weights: Option<&Tensor>, // [B_seq * sup, N, 1] positive f32
+) -> (Tensor, Tensor) {
+    let nh = N_HORIZONS_5M as i64;
+    let m_bool = mask.to_kind(Kind::Float);
+    let m = match stock_weights {
+        Some(w) => &m_bool * w,
+        None => m_bool.shallow_clone(),
+    };
+    let cnt = m.sum_dim_intlist([1i64].as_slice(), true, Kind::Float).clamp_min(1.0);
+    let p_mean = (pred * &m).sum_dim_intlist([1i64].as_slice(), true, Kind::Float) / &cnt;
+    let y_mean = (target * &m).sum_dim_intlist([1i64].as_slice(), true, Kind::Float) / &cnt;
+    let pc = (pred - p_mean) * &m_bool;
+    let yc = (target - y_mean) * &m_bool;
+    let cov = (&pc * &yc * &m).sum_dim_intlist([1i64].as_slice(), false, Kind::Float); // [B_seq*sup, H]
+    let pn = (pc.square() * &m).sum_dim_intlist([1i64].as_slice(), false, Kind::Float).clamp_min(1e-8).sqrt();
+    let yn = (yc.square() * &m).sum_dim_intlist([1i64].as_slice(), false, Kind::Float).clamp_min(1e-8).sqrt();
+    let ic = (cov / (pn * yn)).reshape([n_seq, sup_bars, nh]);
+    let valid_b = m_bool
+        .sum_dim_intlist([1i64].as_slice(), false, Kind::Float)
+        .ge(20.0)
+        .to_kind(Kind::Float)
+        .reshape([n_seq, sup_bars, nh]);
+    let seg_cnt = valid_b.sum_dim_intlist([1i64].as_slice(), false, Kind::Float).clamp_min(1.0); // [B_seq, H]
+    let seg_ic = (&ic * &valid_b).sum_dim_intlist([1i64].as_slice(), false, Kind::Float) / &seg_cnt; // [B_seq, H]
+    let seg_ok = valid_b.sum_dim_intlist([1i64].as_slice(), false, Kind::Float).ge(1.0).to_kind(Kind::Float);
+    let n_ok = seg_ok.sum_dim_intlist([0i64].as_slice(), false, Kind::Float).clamp_min(1.0);
+    let mean_ic = (&seg_ic * &seg_ok).sum_dim_intlist([0i64].as_slice(), false, Kind::Float) / &n_ok;
+    let var_ic = ((&seg_ic - mean_ic.unsqueeze(0)).square() * &seg_ok)
+        .sum_dim_intlist([0i64].as_slice(), false, Kind::Float)
+        / &n_ok;
+    let icir = &mean_ic / (var_ic.clamp_min(1e-8).sqrt() + 0.05);
+    let obj = ((&mean_ic + &icir * icir_weight) * hw_norm_1d).sum(Kind::Float);
+    (-obj, (&mean_ic * hw_norm_1d).sum(Kind::Float))
+}
+
+pub(super) fn seg_within_sector_icir_loss(
+    pred: &Tensor,
+    target: &Tensor,
+    sector_ids: &Tensor,
+    mask: &Tensor,
+    n_sectors: i64,
+    n_seq: i64,
+    sup_bars: i64,
+    hw_norm_1d: &Tensor,
+    icir_weight: f64,
+    stock_weights: Option<&Tensor>,
+) -> Tensor {
+    let m_bool = mask.to_kind(Kind::Float);
+    let m = match stock_weights {
+        Some(w) => &m_bool * w,
+        None => m_bool.shallow_clone(),
+    };
+    let onehot = sector_ids
+        .clamp(0, n_sectors - 1)
+        .one_hot(n_sectors)
+        .to_kind(Kind::Float);
+    let oh_t = onehot.transpose(1, 2);
+    let sc = oh_t.bmm(&m).clamp_min(1.0);
+    let p_sm = oh_t.bmm(&(pred * &m)) / &sc;
+    let y_sm = oh_t.bmm(&(target * &m)) / &sc;
+    let p_rel = (pred - onehot.bmm(&p_sm)) * &m_bool;
+    let y_rel = (target - onehot.bmm(&y_sm)) * &m_bool;
+    let (loss, _) = seg_cs_icir_loss(&p_rel, &y_rel, mask, n_seq, sup_bars, hw_norm_1d, icir_weight, stock_weights);
+    loss
+}
+
+/// Horizon-weighted contiguous smoothness loss (zero gradient on zero-weighted horizons like `1d/2d`!).
+pub(super) fn hw_block_smoothness_loss(
+    pred: &Tensor, // [n_seq * sup_bars, N, H]
+    mask: &Tensor, // [n_seq * sup_bars, N, H] bool
+    n_seq: i64,
+    sup_bars: i64,
+    hw_norm: &Tensor, // [1, 1, 1, H]
+) -> Tensor {
+    if sup_bars < 2 {
+        return Tensor::zeros([], (Kind::Float, pred.device()));
+    }
+    let sz = pred.size();
+    let (n, h) = (sz[1], sz[2]);
+    let p = pred.reshape([n_seq, sup_bars, n, h]);
+    let m = mask.reshape([n_seq, sup_bars, n, h]).to_kind(Kind::Float);
+    let p0 = p.narrow(1, 0, sup_bars - 1);
+    let p1 = p.narrow(1, 1, sup_bars - 1);
+    let both = m.narrow(1, 0, sup_bars - 1) * m.narrow(1, 1, sup_bars - 1) * hw_norm;
+    let num = ((p1 - p0).square() * &both).sum(Kind::Float);
+    let den = both.sum(Kind::Float).clamp_min(1.0);
+    num / den
+}
+
+/// Horizon-weighted QLIKE volatility loss (zero gradient on inactive horizons!).
+pub(super) fn hw_qlike_vol_loss(
+    pred_log_rv: &Tensor,
+    target_log_rv: &Tensor,
+    mask: &Tensor,
+    hw_norm: &Tensor, // [1, 1, H]
+) -> Tensor {
+    let diff = ((target_log_rv - pred_log_rv) * 2.0).clamp(-4.0, 4.0);
+    let ql = diff.exp() - diff - 1.0;
+    let m = mask.to_kind(Kind::Float) * hw_norm;
+    (ql * &m).sum(Kind::Float) / m.sum(Kind::Float).clamp_min(1.0)
+}
+
+/// End-to-end differentiable cost-, volatility-, and sector-neutral portfolio net-Sharpe loss
+/// computed directly over each `sup_bars`-bar training sequence (`100%` GPU-resident & HIPGraph safe!).
+/// Teaches the Transformer to maximize realized next-bar executable return net of ToD+ADV spreads
+/// on exact cross-bar weight turnover `|w_t - w_{t-1}|`, mirroring the session-bounded Boyd-GP MPC!
+#[allow(clippy::too_many_arguments)]
+fn diff_net_sharpe_loss(
+    mu_s: &Tensor,        // [B*T, N, H] f32
+    stock_mask: &Tensor,  // [B, T, N] bool
+    sector_ids: &Tensor,  // [B, T, N] i64
+    is_overnight: &Tensor,// [B, T] bool
+    step_ret: &Tensor,    // [B, T, N] f32
+    half_spread: &Tensor, // [B, T, N] f32
+    n_sectors: i64,
+    n_seq: i64,
+    sup_bars: i64,
+    cost_mult: f64,
+) -> Tensor {
+    let n = mu_s.size()[1];
+    let bt = n_seq * sup_bars;
+    // Composite multi-horizon intraday alpha score (`10m, 20m, 40m, 80m, 160m`)
+    let score = (mu_s.select(-1, 1) * 0.10
+        + mu_s.select(-1, 2) * 0.20
+        + mu_s.select(-1, 3) * 0.25
+        + mu_s.select(-1, 4) * 0.25
+        + mu_s.select(-1, 5) * 0.20)
+        .reshape([bt, n]);
+
+    let m = stock_mask.reshape([bt, n]).to_kind(Kind::Float);
+    let oh = sector_ids
+        .reshape([bt, n])
+        .clamp(0, n_sectors - 1)
+        .one_hot(n_sectors)
+        .to_kind(Kind::Float)
+        * m.unsqueeze(-1);
+    let cnt = oh.sum_dim_intlist([1i64].as_slice(), false, Kind::Float).clamp_min(1.0);
+    let sec_mean = oh.transpose(1, 2).bmm(&score.unsqueeze(-1)).squeeze_dim(-1) / cnt; // [BT, S]
+    let s_sec = (score - oh.bmm(&sec_mean.unsqueeze(-1)).squeeze_dim(-1)) * &m;
+
+    let sd = ((&s_sec * &s_sec).sum_dim_intlist([1i64].as_slice(), true, Kind::Float)
+        / m.sum_dim_intlist([1i64].as_slice(), true, Kind::Float).clamp_min(1.0))
+    .clamp_min(1e-6)
+    .sqrt();
+    // Bounded smooth long/short weights, exact L1 gross = 1.0 (scaled to 0.35 on overnight steps!)
+    let w_raw = (s_sec / sd).tanh() * &m;
+    let l1 = w_raw
+        .abs()
+        .sum_dim_intlist([1i64].as_slice(), true, Kind::Float)
+        .clamp_min(1e-4);
+    let ov_scale = is_overnight.reshape([bt, 1]).to_kind(Kind::Float) * (-0.65) + 1.0;
+    let w = (w_raw / l1 * ov_scale).reshape([n_seq, sup_bars, n]);
+
+    let w_cur = w.narrow(1, 1, sup_bars - 1);
+    let w_prev = w.narrow(1, 0, sup_bars - 1);
+    let dw_smooth = ((&w_cur - &w_prev).square() + 1e-10).sqrt();
+    let r_cur = step_ret.narrow(1, 1, sup_bars - 1);
+    let sp_cur = half_spread.narrow(1, 1, sup_bars - 1);
+
+    let gross_bar = (&w_cur * r_cur).sum_dim_intlist([-1i64].as_slice(), false, Kind::Float);
+    let cost_bar = (dw_smooth * sp_cur * cost_mult).sum_dim_intlist([-1i64].as_slice(), false, Kind::Float);
+    let net_bar = gross_bar - cost_bar; // [B_seq, sup_bars - 1]
+    let mean_r = net_bar.mean(Kind::Float);
+    let std_r = (net_bar.var(false) + 1e-10).sqrt();
+    -(mean_r / std_r)
+}
+
+/// Helper: exact UTC epoch milliseconds for Jan 1 `year` (no chrono dependency needed).
+pub(super) fn utc_year_start_ms(year: i32) -> i64 {
+    let mut days: i64 = 0;
+    for y in 1970..year {
+        let leap = (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0);
+        days += if leap { 366 } else { 365 };
+    }
+    days * 86_400_000
+}
+
+/// Strictly causal expanding-window walk-forward split for calendar year `eval_year`:
+/// - `train_idx`: `< (eval_year - 1)-01-01 - 14d`
+/// - `cal_idx`: `(eval_year - 1)-01-01 .. (eval_year - 1)-12-17` (14-day purge on both sides!)
+/// - `val_sel_idx`: last 40% of `cal_idx` (strictly inside `eval_year - 1` — ZERO peeking at `eval_year`!)
+/// - `eval_idx`: full calendar year `eval_year` (`eval_year-01-01 .. (eval_year+1)-01-01`)
+fn build_walk_forward_splits(
+    dec_ts_ms: &[i64],
+    eval_year: i32,
+) -> (Vec<usize>, Vec<usize>, Vec<usize>, Vec<usize>) {
+    let purge_ms: i64 = 14 * 86_400_000;
+    let cal_start = utc_year_start_ms(eval_year - 1);
+    let eval_start = utc_year_start_ms(eval_year);
+    let eval_end = utc_year_start_ms(eval_year + 1);
+    let train_end = cal_start - purge_ms;
+    let cal_end = eval_start - purge_ms;
+
+    let mut tr = Vec::new();
+    let mut cal = Vec::new();
+    let mut ev = Vec::new();
+    for (k, &ts) in dec_ts_ms.iter().enumerate() {
+        if ts < train_end {
+            tr.push(k);
+        } else if ts >= cal_start && ts < cal_end {
+            cal.push(k);
+        } else if ts >= eval_start && ts < eval_end {
+            ev.push(k);
+        }
+    }
+    let sel_start = (cal.len() * 60) / 100;
+    let val_sel = cal[sel_start..].to_vec();
+    (tr, cal, val_sel, ev)
+}
+
 pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
     let dev = gpu_device()?;
     tch::manual_seed(args.seed);
+    // Guarantee FlashAttention / MemEfficient SDPA on ROCm & CUDA (prevent accidental Math fallback!)
+    let _ = set_sdpa_backends(true, true, true, false);
 
     let run_dir = Path::new(shared::paths::TRAINING_PATH)
         .join("intraday_5m_runs")
         .join(&args.run);
     std::fs::create_dir_all(&run_dir)?;
 
-    let panel = Intraday5mPanel::load_or_build(
-        &args.bars_dir,
-        &args.universe_path,
-        Some(&args.daily_meta_path),
-        args.max_equities,
-        args.decision_stride,
-        args.start_year,
-        Some(&args.cache_path),
-    )?;
-    // Strictly inner_train_idx (2017-01 .. 2023-06, 1,605d) so inner_cal_idx (304d) stays 100% OOF!
-    let store = GpuIntraday5mStore::new(&panel, dev, 0.0, true);
+    // Zero-copy mmap store (~5ms load, ~10MB heap, ~0.05GB dataset VRAM instead of 26GB RAM + 21GB VRAM!)
+    if !args.cache_path.is_file() {
+        let _ = Intraday5mPanel::load_or_build(
+            &args.bars_dir,
+            &args.universe_path,
+            Some(&args.daily_meta_path),
+            args.max_equities,
+            args.decision_stride,
+            args.start_year,
+            Some(&args.cache_path),
+        )?;
+    }
+    let mmap = std::sync::Arc::new(MmapIntraday5m::open_or_convert(&args.cache_path)?);
+    // Compact eval-only panel (~4 GB vs 26 GB — omits prim_5m, y_exec_raw, and 63 unused stock cols!)
+    let panel = mmap.build_eval_panel();
+
+    let (train_indices, cal_indices, sel_full_indices, eval_indices, eval_label): (
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        String,
+    ) = if let Some(yr) = args.wf_eval_year {
+        let (tr, cal, sel, ev) = build_walk_forward_splits(&panel.dec_ts_ms, yr);
+        println!(
+            "=== Walk-Forward Split (OOS Year {yr}) | train={} | cal={} (sel={}) | oos_eval={} ===",
+            tr.len(),
+            cal.len(),
+            sel.len(),
+            ev.len()
+        );
+        (tr, cal, sel, ev, format!("wf_{yr}"))
+    } else {
+        (
+            mmap.hdr.inner_train_idx.clone(),
+            panel.inner_cal_idx.clone(),
+            panel.val_idx.clone(),
+            panel.val_idx.clone(),
+            "val".to_string(),
+        )
+    };
+
+    let mut batcher = MmapDenseBatcher::new(&mmap, dev, args.n_seq, args.seg_len);
+    let prefetcher = AsyncMmapPrefetcher::spawn(
+        std::sync::Arc::clone(&mmap),
+        train_indices,
+        dev,
+        args.n_seq,
+        args.seg_len,
+        args.seed as u64,
+        args.same_session_targets,
+    );
 
     let mcfg = DenseAxialConfig {
-        f_in: store.f_stock + N_PRIM_5M as i64,
-        f_macro: store.f_macro,
-        n_sectors: panel.n_sectors,
+        f_in: mmap.hdr.f_in as i64,
+        f_macro: mmap.hdr.f_macro as i64,
+        n_sectors: mmap.hdr.n_sectors,
         seg_len: args.seg_len,
         warmup_bars: args.warmup_bars,
         d_model: args.d_model,
@@ -891,6 +1528,9 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
         dual_overnight: args.dual_overnight,
         latent_moe: args.latent_moe,
         n_experts: args.n_experts,
+        use_cross_stock: args.use_cross_stock,
+        cross_stock_attn: args.cross_stock_attn,
+        hybrid_cross_stock: args.hybrid_cross_stock,
     };
 
     let vs = nn::VarStore::new(dev);
@@ -908,20 +1548,24 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
         .collect();
     let n_params: usize = raw_vars.iter().map(|(_, t)| t.numel()).sum();
     let sup_bars = (args.seg_len - args.warmup_bars).max(1);
-    let step_flops = model.est_step_flops(args.n_seq, args.seg_len, store.n_stocks);
+    let n_stocks = mmap.hdr.n_stocks as i64;
+    let step_flops = model.est_step_flops(args.n_seq, args.seg_len, n_stocks);
     println!(
-        "=== DenseAxial 5m Train: {} | params={n_params} | B_seq={} x L={} (sup={} bars = {} cross-sections/step) x N={} | D={} H={} layers={} | latent_moe={} muon={} | {:.2} TFLOP/step ===",
+        "=== DenseAxial 5m Train (mmap+graph): {} | params={n_params} | B_seq={} x L={} (sup={} bars = {} cs/step) x N={} | D={} H={} L={} | cross={} cs_attn={} w_port={:.2} trad_w={:.2} graph={} | {:.2} TFLOP/step ===",
         args.run,
         args.n_seq,
         args.seg_len,
         sup_bars,
         args.n_seq * sup_bars,
-        store.n_stocks,
+        n_stocks,
         args.d_model,
         args.n_heads,
         args.n_layers,
-        args.latent_moe,
-        args.use_muon,
+        args.use_cross_stock,
+        args.cross_stock_attn,
+        args.w_port,
+        args.tradability_weight,
+        args.use_cuda_graphs,
         step_flops / 1e12,
     );
 
@@ -943,6 +1587,7 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
             adamw_wd: args.weight_decay,
             orthogonalizer: Orthogonalizer::PolarExpress5,
             cautious_weight_decay: true,
+            capture_step_graphs: false, // Benchmarked: eager NorMuon is 4.6ms vs 14.5ms graphed on R9700!
             force_adamw_name_substrings: vec![
                 "wide_".into(),
                 "sector_emb".into(),
@@ -978,15 +1623,13 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
         _ => LOSS_HW_INTRADAY,
     };
     let hw_sum: f64 = loss_hw.iter().map(|&w| f64::from(w)).sum::<f64>().max(1e-8);
+    let hw_vec_t = Tensor::from_slice(&loss_hw).to_device(dev);
+    let hw_norm_1d = &hw_vec_t / hw_vec_t.sum(Kind::Float).clamp_min(1e-8);
+    let hw_norm_3d = hw_norm_1d.reshape([1, 1, N_HORIZONS_5M as i64]);
+    let hw_norm_4d = hw_norm_3d.unsqueeze(0);
 
-    // Fast periodic Val slice (first 3,200 bars? No: evenly spaced 10 contiguous 320-bar chunks across ALL 4 seasons of Val!)
-    let mut val_fast_idx: Vec<usize> = Vec::with_capacity(3200);
-    let n_val = panel.val_idx.len();
-    for c in 0..10 {
-        let st = (c * n_val) / 10;
-        let en = (st + 320).min(n_val);
-        val_fast_idx.extend_from_slice(&panel.val_idx[st..en]);
-    }
+    // Full periodic selection (`step_by(2)` over ALL `sel_full_indices` -> ~1.2s, zero subset variance!)
+    let val_eval_idx: Vec<usize> = sel_full_indices.iter().copied().step_by(2).collect();
 
     let warmup = (args.steps / 10).min(150);
     let lr_at = |step: usize| -> f64 {
@@ -1003,8 +1646,172 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
     let mut best_score = f64::NEG_INFINITY;
     let mut best_step = 0usize;
     let mut no_improve = 0usize;
-    let mut t_int = Instant::now();
 
+    // Build reusable forward + loss + backward + GPU grad-clip closure on static `batcher` GPU buffers!
+    let b_sup = args.n_seq * sup_bars;
+    let nh = N_HORIZONS_5M as i64;
+    let n_sectors = mmap.hdr.n_sectors;
+
+    let run_fwd_bwd_clip = |batcher: &MmapDenseBatcher, opt: &mut Opt, acc_buf: &mut Tensor| {
+        match opt {
+            Opt::AdamW(o) => o.zero_grad(),
+            Opt::Muon(m) => m.zero_grad(),
+        }
+        let stock_w = if args.tradability_weight > 0.0 {
+            let tw = args.tradability_weight.clamp(0.0, 1.0);
+            let tr = batcher
+                .trad_w
+                .narrow(1, args.warmup_bars, sup_bars)
+                .to_kind(Kind::Float);
+            Some(
+                (&tr * tw + (1.0 - tw))
+                    .clamp_min(0.25)
+                    .reshape([b_sup, n_stocks, 1]),
+            )
+        } else if args.liq_loss_weight > 0.0 && mcfg.f_in >= 49 {
+            let s = (batcher
+                .x_in
+                .narrow(1, args.warmup_bars, sup_bars)
+                .select(-1, 48)
+                .to_kind(Kind::Float)
+                * 1.5)
+                .sigmoid();
+            Some(
+                ((&s - 0.5) * args.liq_loss_weight + 1.0)
+                    .clamp_min(0.25)
+                    .reshape([b_sup, n_stocks, 1]),
+            )
+        } else {
+            None
+        };
+
+        let mut x_in = if args.feat_noise > 0.0 {
+            &batcher.x_in + Tensor::randn_like(&batcher.x_in) * args.feat_noise
+        } else {
+            batcher.x_in.shallow_clone()
+        };
+        if args.feat_drop > 0.0 {
+            let keep = Tensor::rand([1, 1, 1, mcfg.f_in], (Kind::Float, dev))
+                .ge(args.feat_drop)
+                .to_kind(x_in.kind());
+            x_in = x_in * keep * (1.0 / (1.0 - args.feat_drop));
+        }
+
+        let out = model.forward(
+            &x_in,
+            &batcher.x_macro,
+            &batcher.is_overnight,
+            &batcher.sector_ids,
+            &batcher.stock_mask,
+            true,
+        );
+
+        let mu_s = out.mu_z.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n_stocks, nh]);
+        let lrv_s = out.pred_log_rv.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n_stocks, nh]);
+        let yr_s = batcher.y_resid.narrow(1, args.warmup_bars, sup_bars).to_kind(Kind::Float).reshape([b_sup, n_stocks, nh]);
+        let ye_s = batcher.y_exec_z.narrow(1, args.warmup_bars, sup_bars).to_kind(Kind::Float).reshape([b_sup, n_stocks, nh]);
+        let yv_s = batcher.y_valid.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n_stocks, nh]);
+        let ylrv_s = batcher.y_log_rv.narrow(1, args.warmup_bars, sup_bars).to_kind(Kind::Float).reshape([b_sup, n_stocks, nh]);
+        let sec_s = batcher.sector_ids.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n_stocks]);
+
+        let l_sec = seg_within_sector_icir_loss(
+            &mu_s,
+            &yr_s,
+            &sec_s,
+            &yv_s,
+            n_sectors,
+            args.n_seq,
+            sup_bars,
+            &hw_norm_1d,
+            args.icir_weight,
+            stock_w.as_ref(),
+        );
+        let (l_cs, tr_ic) = seg_cs_icir_loss(
+            &mu_s,
+            &ye_s,
+            &yv_s,
+            args.n_seq,
+            sup_bars,
+            &hw_norm_1d,
+            args.icir_weight,
+            stock_w.as_ref(),
+        );
+        let mf = yv_s.to_kind(Kind::Float) * &hw_norm_3d;
+        let l_huber = (mu_s.huber_loss(&yr_s, tch::Reduction::None, 2.0) * &mf).sum(Kind::Float)
+            / mf.sum(Kind::Float).clamp_min(1.0);
+        let l_smooth = hw_block_smoothness_loss(&mu_s, &yv_s, args.n_seq, sup_bars, &hw_norm_4d);
+        let l_vol = hw_qlike_vol_loss(&lrv_s, &ylrv_s, &yv_s, &hw_norm_3d);
+
+        let mut loss = &l_sec * args.w_sec_ic
+            + &l_cs * args.w_cs_ic
+            + &l_huber * args.w_huber
+            + &l_smooth * args.w_smooth
+            + &l_vol * args.w_vol;
+
+        if args.w_port > 0.0 && sup_bars > 1 {
+            let l_port = diff_net_sharpe_loss(
+                &mu_s,
+                &batcher.stock_mask.narrow(1, args.warmup_bars, sup_bars),
+                &batcher.sector_ids.narrow(1, args.warmup_bars, sup_bars),
+                &batcher.is_overnight.narrow(1, args.warmup_bars, sup_bars),
+                &batcher.step_ret.narrow(1, args.warmup_bars, sup_bars),
+                &batcher.half_spread.narrow(1, args.warmup_bars, sup_bars),
+                n_sectors,
+                args.n_seq,
+                sup_bars,
+                args.port_cost_mult,
+            );
+            loss = loss + l_port * args.w_port;
+        }
+
+        loss.backward();
+
+        // 100% GPU-resident branchless global grad-norm clipping (ZERO CPU-GPU syncs!)
+        tch::no_grad(|| {
+            let mut sq_t = Tensor::zeros([], (Kind::Float, dev));
+            for (_, p) in &raw_vars {
+                let g = p.grad();
+                if g.defined() {
+                    sq_t += g.square().sum(Kind::Float);
+                }
+            }
+            let sc = (sq_t.sqrt().clamp_min(1e-6).reciprocal() * 1.5).clamp_max(1.0);
+            for (_, p) in &raw_vars {
+                let mut g = p.grad();
+                if g.defined() {
+                    let _ = g.g_mul_(&sc);
+                }
+            }
+            *acc_buf += Tensor::stack(&[loss.detach(), tr_ic.detach(), l_vol.detach()], 0);
+        });
+    };
+
+    // Attempt full HIPGraph / CUDAGraph capture of fwd+loss+bwd+clip!
+    let mut fwd_bwd_graph: Option<crate::torch::cuda::graph::CudaGraph> = None;
+    if args.use_cuda_graphs && crate::torch::cuda::graph::CudaGraph::is_available() {
+        prefetcher.next_into(&mut batcher);
+        if let Ok(Some(graph)) = crate::torch::cuda::graph::CudaGraph::new(dev) {
+            let cap = graph.with_stream_scope(|g| {
+                for _ in 0..3 {
+                    run_fwd_bwd_clip(&batcher, &mut opt, &mut acc);
+                }
+                g.capture(|| {
+                    run_fwd_bwd_clip(&batcher, &mut opt, &mut acc);
+                })
+            });
+            let _ = acc.zero_();
+            match cap {
+                Ok(Ok(())) => {
+                    println!("  [HIP/CUDA Graph] Captured full DenseAxial fwd+loss+bwd+clip graph!");
+                    fwd_bwd_graph = Some(graph);
+                }
+                Ok(Err(e)) => println!("  [HIP/CUDA Graph skipped, falling back to eager: {e}]"),
+                Err(e) => println!("  [HIP/CUDA Graph scope error, falling back to eager: {e}]"),
+            }
+        }
+    }
+
+    let mut t_int = Instant::now();
     for step in 1..=args.steps {
         let cur_lr = lr_at(step - 1);
         let lr_ratio = (cur_lr / args.lr.max(1e-12)).clamp(0.0, 2.0);
@@ -1016,141 +1823,17 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
             }
         }
 
-        let batch = store.sample_dense_segments(args.n_seq, args.seg_len);
-        let liq_loss_w = if args.liq_loss_weight > 0.0 && mcfg.f_in >= 49 {
-            let s = (batch
-                .x_in
-                .narrow(1, args.warmup_bars, sup_bars)
-                .select(-1, 48)
-                .to_kind(Kind::Float)
-                * 1.5)
-                .sigmoid();
-            Some(
-                ((&s - 0.5) * args.liq_loss_weight + 1.0)
-                    .clamp_min(0.25)
-                    .reshape([args.n_seq * sup_bars, store.n_stocks, 1]),
-            )
-        } else {
-            None
-        };
+        prefetcher.next_into(&mut batcher);
 
-        let mut x_in = if args.feat_noise > 0.0 {
-            &batch.x_in + Tensor::randn_like(&batch.x_in) * args.feat_noise
+        if let Some(ref graph) = fwd_bwd_graph {
+            let _ = graph.with_stream_scope(|g| g.replay());
         } else {
-            batch.x_in
-        };
-        if args.feat_drop > 0.0 {
-            let keep = Tensor::rand([1, 1, 1, mcfg.f_in], (Kind::Float, dev))
-                .ge(args.feat_drop)
-                .to_kind(x_in.kind());
-            x_in = x_in * keep * (1.0 / (1.0 - args.feat_drop));
+            run_fwd_bwd_clip(&batcher, &mut opt, &mut acc);
         }
 
         match &mut opt {
-            Opt::AdamW(o) => o.zero_grad(),
-            Opt::Muon(m) => m.zero_grad(),
-        }
-
-        let out = model.forward(
-            &x_in,
-            &batch.x_macro,
-            &batch.is_overnight,
-            &batch.sector_ids,
-            &batch.stock_mask,
-            true,
-        );
-
-        // Slice supervised post-warmup bars `warmup_bars..seg_len` -> [B_seq * sup_bars, N, H]
-        let b_sup = args.n_seq * sup_bars;
-        let nh = N_HORIZONS_5M as i64;
-        let mu_s = out
-            .mu_z
-            .narrow(1, args.warmup_bars, sup_bars)
-            .reshape([b_sup, store.n_stocks, nh]);
-        let lrv_s = out
-            .pred_log_rv
-            .narrow(1, args.warmup_bars, sup_bars)
-            .reshape([b_sup, store.n_stocks, nh]);
-        let yr_s = batch
-            .y_resid
-            .narrow(1, args.warmup_bars, sup_bars)
-            .reshape([b_sup, store.n_stocks, nh]);
-        let ye_s = batch
-            .y_exec_z
-            .narrow(1, args.warmup_bars, sup_bars)
-            .reshape([b_sup, store.n_stocks, nh]);
-        let yv_s = batch
-            .y_valid
-            .narrow(1, args.warmup_bars, sup_bars)
-            .reshape([b_sup, store.n_stocks, nh]);
-        let ylrv_s = batch
-            .y_log_rv
-            .narrow(1, args.warmup_bars, sup_bars)
-            .reshape([b_sup, store.n_stocks, nh]);
-        let sec_s = batch
-            .sector_ids
-            .narrow(1, args.warmup_bars, sup_bars)
-            .reshape([b_sup, store.n_stocks]);
-
-        let l_sec = within_sector_icir_loss(
-            &mu_s,
-            &yr_s,
-            &sec_s,
-            &yv_s,
-            panel.n_sectors,
-            &loss_hw,
-            args.icir_weight,
-            liq_loss_w.as_ref(),
-        );
-        let (l_cs, tr_ic) = cs_icir_loss(
-            &mu_s,
-            &ye_s,
-            &yv_s,
-            &loss_hw,
-            args.icir_weight,
-            liq_loss_w.as_ref(),
-        );
-        let mf = yv_s.to_kind(Kind::Float);
-        let l_huber = (mu_s.huber_loss(&yr_s, tch::Reduction::None, 2.0) * &mf).sum(Kind::Float)
-            / mf.sum(Kind::Float).clamp_min(1.0);
-        // Full contiguous trajectory smoothness across ALL `sup_bars` (e.g. 48 consecutive 5m bars!)
-        let l_smooth = block_smoothness_loss(&mu_s, &yv_s, sup_bars);
-        let l_vol = qlike_vol_loss_5m(&lrv_s, &ylrv_s, &yv_s);
-
-        let loss = &l_sec * args.w_sec_ic
-            + &l_cs * args.w_cs_ic
-            + &l_huber * args.w_huber
-            + &l_smooth * args.w_smooth
-            + &l_vol * args.w_vol;
-
-        loss.backward();
-        match &mut opt {
-            Opt::AdamW(o) => {
-                o.clip_grad_norm(1.5);
-                o.step();
-            }
-            Opt::Muon(m) => {
-                tch::no_grad(|| {
-                    let mut sq = 0.0f64;
-                    for (_, p) in &raw_vars {
-                        let g = p.grad();
-                        if g.defined() {
-                            sq += g.to_kind(Kind::Float).square().sum(Kind::Float).double_value(&[]);
-                        }
-                    }
-                    let gn = sq.sqrt();
-                    if gn > 1.5 && gn.is_finite() {
-                        let sc = 1.5 / gn;
-                        for (_, p) in &raw_vars {
-                            let mut g = p.grad();
-                            if g.defined() {
-                                let _ = g.g_mul_scalar_(sc);
-                            }
-                        }
-                    }
-                });
-                m.step(StepKind::Primary);
-            }
+            Opt::AdamW(o) => o.step(),
+            Opt::Muon(m) => m.step(StepKind::Primary),
         }
 
         let decay = args.ema_decay.min((1.0 + step as f64) / (10.0 + step as f64));
@@ -1158,7 +1841,6 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
             for (pe, pr) in &ema_pairs {
                 let _ = pe.shallow_clone().lerp_(pr, 1.0 - decay);
             }
-            acc += Tensor::stack(&[loss.detach(), tr_ic.detach(), l_vol.detach()], 0);
         });
         acc_n += 1;
 
@@ -1171,11 +1853,16 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
             let _ = acc.zero_();
             acc_n = 0;
 
-            let (v_mu, v_lrv) =
-                predict_split_dense(&ema_model, &store, &val_fast_idx, args.seg_len, args.warmup_bars);
-            let metrics = evaluate_predictions_5m(&panel, &val_fast_idx, &v_mu, Some(&v_lrv));
-            let mean_ric = metrics.iter().map(|m| m.rank_ic).sum::<f64>() / metrics.len() as f64;
-            let mean_sric = metrics.iter().map(|m| m.sec_rank_ic).sum::<f64>() / metrics.len() as f64;
+            let (v_mu_full, v_lrv_full) =
+                predict_split_mmap(&ema_model, &mmap, dev, &sel_full_indices, args.seg_len, args.warmup_bars);
+            let row_len = (n_stocks as usize) * N_HORIZONS_5M;
+            let mut v_mu_sub = Vec::with_capacity(val_eval_idx.len() * row_len);
+            let mut v_lrv_sub = Vec::with_capacity(val_eval_idx.len() * row_len);
+            for k in (0..sel_full_indices.len()).step_by(2) {
+                v_mu_sub.extend_from_slice(&v_mu_full[k * row_len..(k + 1) * row_len]);
+                v_lrv_sub.extend_from_slice(&v_lrv_full[k * row_len..(k + 1) * row_len]);
+            }
+            let metrics = evaluate_predictions_5m(&panel, &val_eval_idx, &v_mu_sub, Some(&v_lrv_sub));
             let w_ric: f64 = metrics
                 .iter()
                 .zip(loss_hw.iter())
@@ -1188,19 +1875,20 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
                 .map(|(m, &w)| m.sec_rank_ic * f64::from(w))
                 .sum::<f64>()
                 / hw_sum;
-            let mean_ql = metrics
+            let w_ql: f64 = metrics
                 .iter()
-                .map(|m| m.vol_qlike_ratio.unwrap_or(1.0))
+                .zip(loss_hw.iter())
+                .map(|(m, &w)| m.vol_qlike_ratio.unwrap_or(1.0) * f64::from(w))
                 .sum::<f64>()
-                / metrics.len() as f64;
-            let sel_score = 120.0 * w_sric + 80.0 * w_ric - 0.15 * mean_ql;
+                / hw_sum;
+            let sel_score = 120.0 * w_sric + 80.0 * w_ric - 0.15 * w_ql;
 
             println!(
-                "[step {:4}/{}] {:5.1} ms/step ({:5.1} TFLOPS) | tr_loss={:.3} tr_ic={:+.4} | VAL mean_RIC={:+.5} SecRIC={:+.5} | 20m/40m/80m/160m SecRIC={:+.4}/{:+.4}/{:+.4}/{:+.4} | QL={:.4} | sel={:+.3}",
+                "[step {:4}/{}] {:5.1} ms/step ({:5.1} TFLOPS) | tr_loss={:.3} tr_ic={:+.4} | VAL wRIC={:+.5} wSecRIC={:+.5} | 20m/40m/80m/160m SecRIC={:+.4}/{:+.4}/{:+.4}/{:+.4} | wQL={:.4} | sel={:+.3}",
                 step, args.steps, ms_per_step, tflops, means[0], means[1],
-                mean_ric, mean_sric,
+                w_ric, w_sric,
                 metrics[2].sec_rank_ic, metrics[3].sec_rank_ic, metrics[4].sec_rank_ic, metrics[5].sec_rank_ic,
-                mean_ql, sel_score
+                w_ql, sel_score
             );
 
             if sel_score > best_score {
@@ -1219,28 +1907,52 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
         }
     }
 
-    // Final full native-5m Validation evaluation through strictly OOF calibrator + train-frozen Boyd-GP MPC!
+    // Final full native-5m evaluation through strictly OOF calibrator + OOF-frozen Boyd-GP MPC!
+    drop(fwd_bwd_graph);
     ema_vs.load(run_dir.join("best.safetensors"))?;
-    let frozen = load_or_freeze_mpc_settings(&panel, &args.mpc_settings_path, false)?;
-    // Predict ALL 23,417 unseen OOF bars of `inner_cal_idx` in ~2 seconds via dense sliding windows!
-    let (cal_mu_full, _) = predict_split_dense(&ema_model, &store, &panel.inner_cal_idx, args.seg_len, args.warmup_bars);
-    let oof_cal_idx = subsample_keeping_overnight(&panel, &panel.inner_cal_idx, 1);
-    let _ = oof_cal_idx;
-    let cal = ReturnCalibrator5m::fit(&panel, &panel.inner_cal_idx, &cal_mu_full, frozen.shrink_kappa);
+    let (cal_mu_full, cal_lrv_full) =
+        predict_split_mmap(&ema_model, &mmap, dev, &cal_indices, args.seg_len, args.warmup_bars);
+    let frozen = if args.wf_eval_year.is_none() && !args.trade_ready_mpc && args.mpc_settings_path.is_file() {
+        load_or_freeze_mpc_settings(&panel, &args.mpc_settings_path, false)?
+    } else if args.trade_ready_mpc {
+        let cal_pvol = extract_pred_vol_dense(&panel, &cal_indices, &cal_lrv_full);
+        let intra_only = args.horizon_profile != "balanced";
+        let (mpc, kappa) = freeze_mpc_trade_ready_oof(&panel, &cal_indices, &cal_mu_full, Some(&cal_pvol), intra_only);
+        FrozenMpcSettings { mpc, shrink_kappa: kappa }
+    } else {
+        let cal_pvol = extract_pred_vol_dense(&panel, &cal_indices, &cal_lrv_full);
+        let intra_only = args.horizon_profile != "balanced";
+        let (mpc, kappa) = if args.wf_eval_year.is_some() {
+            freeze_mpc_trade_ready_oof(&panel, &cal_indices, &cal_mu_full, Some(&cal_pvol), intra_only)
+        } else {
+            freeze_mpc_intraday_160m_oof(&panel, &cal_mu_full, Some(&cal_pvol))
+        };
+        let f = FrozenMpcSettings { mpc, shrink_kappa: kappa };
+        if args.wf_eval_year.is_none() {
+            if let Some(p) = args.mpc_settings_path.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&args.mpc_settings_path, serde_json::to_string_pretty(&f)?)?;
+            println!("Saved OOF-frozen pure-intraday 160m MPC -> {}", args.mpc_settings_path.display());
+        }
+        f
+    };
+    let cal = ReturnCalibrator5m::fit(&panel, &cal_indices, &cal_mu_full, frozen.shrink_kappa);
 
-    let (val_mu, val_lrv) = predict_split_dense(&ema_model, &store, &panel.val_idx, args.seg_len, args.warmup_bars);
-    let metrics = evaluate_predictions_5m(&panel, &panel.val_idx, &val_mu, Some(&val_lrv));
+    let (val_mu, val_lrv) =
+        predict_split_mmap(&ema_model, &mmap, dev, &eval_indices, args.seg_len, args.warmup_bars);
+    let metrics = evaluate_predictions_5m(&panel, &eval_indices, &val_mu, Some(&val_lrv));
     let mean_ric = metrics.iter().map(|m| m.rank_ic).sum::<f64>() / metrics.len() as f64;
     let mean_sric = metrics.iter().map(|m| m.sec_rank_ic).sum::<f64>() / metrics.len() as f64;
     let mean_ql = metrics.iter().map(|m| m.vol_qlike_ratio.unwrap_or(1.0)).sum::<f64>() / metrics.len() as f64;
 
-    let (bt_causal, day_ret_c) = run_mpc_backtest_5m(&panel, &panel.val_idx, &val_mu, None, &cal, &frozen.mpc, "val");
-    let pvol = extract_pred_vol_dense(&panel, &panel.val_idx, &val_lrv);
-    let (bt_nvol, day_ret_n) = run_mpc_backtest_5m(&panel, &panel.val_idx, &val_mu, Some(&pvol), &cal, &frozen.mpc, "val");
+    let (bt_causal, day_ret_c) = run_mpc_backtest_5m(&panel, &eval_indices, &val_mu, None, &cal, &frozen.mpc, &eval_label);
+    let pvol = extract_pred_vol_dense(&panel, &eval_indices, &val_lrv);
+    let (bt_nvol, day_ret_n) = run_mpc_backtest_5m(&panel, &eval_indices, &val_mu, Some(&pvol), &cal, &frozen.mpc, &eval_label);
 
     println!(
-        "\n=== Best DenseAxial {} (step={best_step}) Full Native-5m VAL | mean_RIC={mean_ric:+.5} mean_SecRIC={mean_sric:+.5} mean_QL={mean_ql:.4} ===",
-        args.run
+        "\n=== Best DenseAxial {} (step={best_step}) Full Native-5m {} | mean_RIC={mean_ric:+.5} mean_SecRIC={mean_sric:+.5} mean_QL={mean_ql:.4} ===",
+        args.run, eval_label.to_uppercase()
     );
     for (hi, m) in metrics.iter().enumerate() {
         println!(
@@ -1298,6 +2010,7 @@ pub fn run_train_dense_axial(args: DenseAxialTrainArgs) -> Result<()> {
 
 pub fn run_eval_dense_axial(args: DenseAxialEvalArgs) -> Result<()> {
     let dev = gpu_device()?;
+    let _ = set_sdpa_backends(true, true, true, false);
     let dir = if args.run.is_dir() {
         args.run.clone()
     } else {
@@ -1309,43 +2022,154 @@ pub fn run_eval_dense_axial(args: DenseAxialEvalArgs) -> Result<()> {
         &std::fs::read_to_string(dir.join("meta.json"))
             .with_context(|| format!("read {}", dir.join("meta.json").display()))?,
     )?;
-    let panel = Intraday5mPanel::load_or_build(
-        &args.bars_dir,
-        &args.universe_path,
-        Some(&args.daily_meta_path),
-        args.max_equities,
-        args.decision_stride,
-        args.start_year,
-        Some(&args.cache_path),
-    )?;
-    let frozen = load_or_freeze_mpc_settings(&panel, &args.mpc_settings_path, false)?;
-    let store = GpuIntraday5mStore::new(&panel, dev, 0.0, true);
-    let dec_indices: &[usize] = match args.split.as_str() {
-        "val" => &panel.val_idx,
-        "test" => &panel.test_idx,
-        other => bail!("unknown split `{other}`; expected val or test"),
-    };
+    if !args.cache_path.is_file() {
+        let _ = Intraday5mPanel::load_or_build(
+            &args.bars_dir,
+            &args.universe_path,
+            Some(&args.daily_meta_path),
+            args.max_equities,
+            args.decision_stride,
+            args.start_year,
+            Some(&args.cache_path),
+        )?;
+    }
+    let mmap = MmapIntraday5m::open_or_convert(&args.cache_path)?;
+    let panel = mmap.build_eval_panel();
+    let (cal_indices, dec_indices_vec, split_label): (Vec<usize>, Vec<usize>, String) =
+        if let Some(yr) = args.wf_eval_year {
+            let (_tr, cal, _sel, ev) = build_walk_forward_splits(&panel.dec_ts_ms, yr);
+            (cal, ev, format!("wf_{yr}"))
+        } else {
+            let ev = match args.split.as_str() {
+                "val" => panel.val_idx.clone(),
+                "test" => panel.test_idx.clone(),
+                other => bail!("unknown split `{other}`; expected val or test"),
+            };
+            (panel.inner_cal_idx.clone(), ev, args.split.clone())
+        };
+    let dec_indices = dec_indices_vec.as_slice();
 
     let mut vs = nn::VarStore::new(dev);
     let model = DenseAxialNet::new(&vs.root(), &meta.model_config);
     vs.load(dir.join("best.safetensors"))?;
 
-    let (cal_mu, _) = predict_split_dense(
+    let (cal_mu, cal_lrv) = predict_split_mmap(
         &model,
-        &store,
-        &panel.inner_cal_idx,
+        &mmap,
+        dev,
+        &cal_indices,
         meta.model_config.seg_len,
         meta.model_config.warmup_bars,
     );
-    let cal = ReturnCalibrator5m::fit(&panel, &panel.inner_cal_idx, &cal_mu, frozen.shrink_kappa);
-
-    let (ev_mu, ev_lrv) = predict_split_dense(
+    let (ev_mu, ev_lrv) = predict_split_mmap(
         &model,
-        &store,
+        &mmap,
+        dev,
         dec_indices,
         meta.model_config.seg_len,
         meta.model_config.warmup_bars,
     );
+
+    // Compute exact SPY Buy&Hold benchmark on `dec_indices`
+    let (spy_sh, spy_cagr, spy_dd) = {
+        let mut day_spy: Vec<f64> = Vec::new();
+        let mut cur_slot = usize::MAX;
+        for &di in dec_indices {
+            let sl = panel.dec_tod_slot[di];
+            if day_spy.is_empty() || sl <= cur_slot {
+                day_spy.push(0.0);
+            }
+            cur_slot = sl;
+            let r = f64::from(panel.spy_step_ret[di]);
+            if r.is_finite() {
+                *day_spy.last_mut().unwrap() += r;
+            }
+        }
+        let nd = day_spy.len().max(1) as f64;
+        let mean = day_spy.iter().sum::<f64>() / nd;
+        let var = day_spy.iter().map(|&r| (r - mean).powi(2)).sum::<f64>() / nd;
+        let sh = if var > 1e-16 { mean / var.sqrt() * 252.0_f64.sqrt() } else { 0.0 };
+        let mut eq = 1.0;
+        let mut pk = 1.0;
+        let mut dd = 0.0f64;
+        for &r in &day_spy {
+            eq *= (1.0 + r).max(0.01);
+            if eq > pk { pk = eq; }
+            dd = dd.min(eq / pk - 1.0);
+        }
+        let cagr = (eq.powf(252.0 / nd) - 1.0) * 100.0;
+        (sh, cagr, dd * 100.0)
+    };
+
+    // Auto-detect whether this checkpoint has active 1d/2d predictions (`balanced` profile)
+    let has_multiday = (0..cal_mu.len() / N_HORIZONS_5M)
+        .step_by(64)
+        .any(|i| cal_mu[i * N_HORIZONS_5M + 6].abs() > 1e-4);
+
+    if args.gp_dynamic {
+        let cal_pvol = extract_pred_vol_dense(&panel, &cal_indices, &cal_lrv);
+        let (gp_cfg, kappa) = freeze_gp_dynamic_oof(&panel, &cal_indices, &cal_mu, Some(&cal_pvol), has_multiday);
+        let cal = ReturnCalibrator5m::fit(&panel, &cal_indices, &cal_mu, kappa);
+        let metrics = evaluate_predictions_5m(&panel, dec_indices, &ev_mu, Some(&ev_lrv));
+        let mean_ric = metrics.iter().map(|m| m.rank_ic).sum::<f64>() / metrics.len() as f64;
+        let mean_sric = metrics.iter().map(|m| m.sec_rank_ic).sum::<f64>() / metrics.len() as f64;
+        let mean_ql = metrics.iter().map(|m| m.vol_qlike_ratio.unwrap_or(1.0)).sum::<f64>() / metrics.len() as f64;
+
+        let (bt_causal, day_ret_c) = run_gp_dynamic_backtest_5m(&panel, dec_indices, &ev_mu, None, &cal, &gp_cfg, &split_label);
+        let pvol = extract_pred_vol_dense(&panel, dec_indices, &ev_lrv);
+        let (bt_nvol, day_ret_n) = run_gp_dynamic_backtest_5m(&panel, dec_indices, &ev_mu, Some(&pvol), &cal, &gp_cfg, &split_label);
+
+        println!(
+            "\n=== GP-Dynamic {} ({}) | mean_RIC={mean_ric:+.5} mean_SecRIC={mean_sric:+.5} mean_QL={mean_ql:.4} | SPY: Sh={spy_sh:+.3} CAGR={spy_cagr:+.2}% DD={spy_dd:.2}% ===",
+            meta.run, split_label
+        );
+        println!(
+            "  GP-Dyn (causal vol): NetSharpe={:+.3}±{:.3} (Gross={:+.3} [in={:+.2} ov={:+.2}], 2x={:+.3}, 3x={:+.3}) | CAGR={:+.2}% | DD={:.2}% | Calmar={:.2} | TO/d={:.3} | GrossW={:.2} | BE={:.1}bps | NetExp={:.1e} Beta={:.1e}",
+            bt_causal.net_sharpe, bt_causal.net_sharpe_se, bt_causal.gross_sharpe, bt_causal.intraday_gross_sharpe, bt_causal.overnight_gross_sharpe,
+            bt_causal.net_sharpe_2x, bt_causal.net_sharpe_3x, bt_causal.net_cagr_pct, bt_causal.max_dd_pct, bt_causal.calmar,
+            bt_causal.daily_turnover, bt_causal.avg_gross, bt_causal.breakeven_bps, bt_causal.avg_abs_net, bt_causal.avg_abs_beta
+        );
+        println!(
+            "  GP-Dyn (neural vol): NetSharpe={:+.3}±{:.3} (Gross={:+.3} [in={:+.2} ov={:+.2}], 2x={:+.3}, 3x={:+.3}) | CAGR={:+.2}% | DD={:.2}% | Calmar={:.2} | TO/d={:.3} | GrossW={:.2} | BE={:.1}bps | NetExp={:.1e} Beta={:.1e}",
+            bt_nvol.net_sharpe, bt_nvol.net_sharpe_se, bt_nvol.gross_sharpe, bt_nvol.intraday_gross_sharpe, bt_nvol.overnight_gross_sharpe,
+            bt_nvol.net_sharpe_2x, bt_nvol.net_sharpe_3x, bt_nvol.net_cagr_pct, bt_nvol.max_dd_pct, bt_nvol.calmar,
+            bt_nvol.daily_turnover, bt_nvol.avg_gross, bt_nvol.breakeven_bps, bt_nvol.avg_abs_net, bt_nvol.avg_abs_beta
+        );
+        let half = day_ret_c.len() / 2;
+        if half >= 20 {
+            let sh = |rs: &[f64]| -> f64 {
+                let m = rs.iter().sum::<f64>() / rs.len() as f64;
+                let v = rs.iter().map(|&r| (r - m).powi(2)).sum::<f64>() / rs.len() as f64;
+                if v > 1e-16 { m / v.sqrt() * 252.0_f64.sqrt() } else { 0.0 }
+            };
+            println!(
+                "  Half-split NetSharpe ({}d / {}d): causal=({:+.2} / {:+.2}) | neural=({:+.2} / {:+.2})",
+                half, day_ret_c.len() - half,
+                sh(&day_ret_c[..half]), sh(&day_ret_c[half..]),
+                sh(&day_ret_n[..half]), sh(&day_ret_n[half..]),
+            );
+        }
+        return Ok(());
+    }
+
+    let frozen = if let Some(ref freeze_out) = args.freeze_mpc_out {
+        let cal_pvol = extract_pred_vol_dense(&panel, &cal_indices, &cal_lrv);
+        let (mpc, kappa) = if args.trade_ready_mpc {
+            freeze_mpc_trade_ready_oof(&panel, &cal_indices, &cal_mu, Some(&cal_pvol), !has_multiday)
+        } else {
+            freeze_mpc_intraday_160m_oof(&panel, &cal_mu, Some(&cal_pvol))
+        };
+        let f = FrozenMpcSettings { mpc, shrink_kappa: kappa };
+        if let Some(p) = freeze_out.parent() {
+            std::fs::create_dir_all(p)?;
+        }
+        std::fs::write(freeze_out, serde_json::to_string_pretty(&f)?)?;
+        println!("Saved OOF-frozen pure-intraday 160m MPC -> {}", freeze_out.display());
+        f
+    } else {
+        load_or_freeze_mpc_settings(&panel, &args.mpc_settings_path, false)?
+    };
+    let cal = ReturnCalibrator5m::fit(&panel, &cal_indices, &cal_mu, frozen.shrink_kappa);
     let metrics = evaluate_predictions_5m(&panel, dec_indices, &ev_mu, Some(&ev_lrv));
     let mean_ric = metrics.iter().map(|m| m.rank_ic).sum::<f64>() / metrics.len() as f64;
     let mean_sric = metrics.iter().map(|m| m.sec_rank_ic).sum::<f64>() / metrics.len() as f64;
@@ -1356,8 +2180,8 @@ pub fn run_eval_dense_axial(args: DenseAxialEvalArgs) -> Result<()> {
     let (bt_nvol, day_ret_n) = run_mpc_backtest_5m(&panel, dec_indices, &ev_mu, Some(&pvol), &cal, &frozen.mpc, &args.split);
 
     println!(
-        "\n=== DenseAxial {} ({}) | mean_RIC={mean_ric:+.5} mean_SecRIC={mean_sric:+.5} mean_QL={mean_ql:.4} | frozen gamma={:.1} cmult={:.2} kappa={:.1} ===",
-        meta.run, args.split, frozen.mpc.risk_aversion, frozen.mpc.cost_mult, frozen.shrink_kappa
+        "\n=== DenseAxial {} ({}) | mean_RIC={mean_ric:+.5} mean_SecRIC={mean_sric:+.5} mean_QL={mean_ql:.4} | frozen gamma={:.1} cmult={:.2} kappa={:.1} ov_cap={:.2} ===",
+        meta.run, args.split, frozen.mpc.risk_aversion, frozen.mpc.cost_mult, frozen.shrink_kappa, frozen.mpc.overnight_max_gross
     );
     for (hi, m) in metrics.iter().enumerate() {
         println!(
@@ -1408,6 +2232,385 @@ pub fn run_eval_dense_axial(args: DenseAxialEvalArgs) -> Result<()> {
         }
         std::fs::write(&out_path, serde_json::to_string_pretty(&rep)?)?;
         println!("Saved DenseAxial MPC report -> {}", out_path.display());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Args)]
+pub struct DenseAxialBenchArgs {
+    #[arg(long, default_value_t = 8)]
+    pub n_seq: i64,
+    #[arg(long, default_value_t = 32)]
+    pub seg_len: i64,
+    #[arg(long, default_value_t = 8)]
+    pub warmup_bars: i64,
+    #[arg(long, default_value_t = 256)]
+    pub d_model: i64,
+    #[arg(long, default_value_t = 4)]
+    pub n_heads: i64,
+    #[arg(long, default_value_t = 3)]
+    pub n_layers: usize,
+    #[arg(long, default_value_t = 20)]
+    pub iters: usize,
+}
+
+fn time_gpu_ms(warmup: usize, iters: usize, mut f: impl FnMut()) -> f64 {
+    for _ in 0..warmup {
+        f();
+    }
+    tch::Cuda::synchronize(0);
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        f();
+    }
+    tch::Cuda::synchronize(0);
+    t0.elapsed().as_secs_f64() * 1e3 / iters.max(1) as f64
+}
+
+pub(super) fn set_sdpa_backends(flash: bool, mem_eff: bool, cudnn: bool, math: bool) -> Result<()> {
+    use pyo3::types::PyAnyMethods;
+    pyo3::Python::attach(|py| -> Result<()> {
+        let backends = py.import("torch")?.getattr("backends")?.getattr("cuda")?;
+        backends.call_method1("enable_flash_sdp", (flash,))?;
+        backends.call_method1("enable_mem_efficient_sdp", (mem_eff,))?;
+        backends.call_method1("enable_cudnn_sdp", (cudnn,))?;
+        backends.call_method1("enable_math_sdp", (math,))?;
+        Ok(())
+    })
+}
+
+fn try_time_sdpa(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    iters: usize,
+    bwd: bool,
+) -> Option<f64> {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        time_gpu_ms(3, iters, || {
+            if bwd {
+                let qg = q.detach().set_requires_grad(true);
+                let kg = k.detach().set_requires_grad(true);
+                let vg = v.detach().set_requires_grad(true);
+                let y = Tensor::scaled_dot_product_attention::<Tensor>(
+                    &qg, &kg, &vg, None, 0.0, true, None, false,
+                );
+                y.sum(Kind::Float).backward();
+            } else {
+                let _g = tch::no_grad_guard();
+                let _ = Tensor::scaled_dot_product_attention::<Tensor>(
+                    q, k, v, None, 0.0, true, None, false,
+                );
+            }
+        })
+    }))
+    .ok();
+    std::panic::set_hook(prev);
+    res
+}
+
+/// Hardware-grounded GPU micro-profiler for `DenseAxialNet` (FlashAttention backend audit,
+/// component-by-component latency & TFLOPS, Eager vs HIPGraph/CUDAGraph capture!).
+pub fn run_benchmark_dense_axial(args: DenseAxialBenchArgs) -> Result<()> {
+    let dev = gpu_device()?;
+    let b = args.n_seq;
+    let l = args.seg_len;
+    let n = 512i64;
+    let d = args.d_model;
+    let nh = args.n_heads;
+    let hd = d / nh;
+    let iters = args.iters.max(5);
+
+    println!("\n=== DenseAxial GPU Micro-Profiler | B_seq={b} L={l} N={n} D={d} H={nh} (hd={hd}) layers={} ===", args.n_layers);
+
+    // 1. Measured GPU hardware ceilings (BF16 GEMM peak & D2D bandwidth)
+    {
+        let side = 8192i64;
+        let a = Tensor::randn([side, side], (Kind::BFloat16, dev));
+        let bb = Tensor::randn([side, side], (Kind::BFloat16, dev));
+        let gemm_ms = time_gpu_ms(3, 10, || {
+            tch::no_grad(|| {
+                let _ = a.matmul(&bb);
+            });
+        });
+        let peak_tflops = (2.0 * (side as f64).powi(3)) / (gemm_ms * 1e9);
+        let src = Tensor::zeros([1 << 27], (Kind::Float, dev)); // 512 MB
+        let mut dst = Tensor::zeros([1 << 27], (Kind::Float, dev));
+        let copy_ms = time_gpu_ms(3, 10, || {
+            tch::no_grad(|| {
+                dst.copy_(&src);
+            });
+        });
+        let bw_gbs = (2.0 * (1u64 << 27) as f64 * 4.0) / (copy_ms * 1e6);
+        println!("  [Ceiling] 8192x8192 BF16 GEMM: {gemm_ms:.2} ms ({peak_tflops:.1} TFLOPS) | 512MB D2D copy: {copy_ms:.2} ms ({bw_gbs:.0} GB/s)");
+    }
+
+    // 2. FlashAttention / SDPA Backend Audit on EXACT [B*N, H, L, hd] causal shape!
+    {
+        let bn = b * n;
+        let q_nc = Tensor::randn([bn, l, nh, hd], (Kind::BFloat16, dev)).transpose(1, 2);
+        let k_nc = Tensor::randn([bn, l, nh, hd], (Kind::BFloat16, dev)).transpose(1, 2);
+        let v_nc = Tensor::randn([bn, l, nh, hd], (Kind::BFloat16, dev)).transpose(1, 2);
+        let q_c = q_nc.contiguous();
+        let k_c = k_nc.contiguous();
+        let v_c = v_nc.contiguous();
+        let sdpa_fwd_flops = 4.0 * (bn as f64) * (nh as f64) * (l as f64) * (l as f64) * (hd as f64);
+        println!("\n  [SDPA Backend Audit] shape=[{bn}, {nh}, {l}, {hd}] BF16 is_causal=true:");
+        for (name, flags) in [
+            ("default (auto)     ", [true, true, true, true]),
+            ("flash ONLY         ", [true, false, false, false]),
+            ("mem-efficient ONLY ", [false, true, false, false]),
+            ("cuDNN ONLY         ", [false, false, true, false]),
+            ("math ONLY (unfused)", [false, false, false, true]),
+        ] {
+            let _ = set_sdpa_backends(flags[0], flags[1], flags[2], flags[3]);
+            let f_nc = try_time_sdpa(&q_nc, &k_nc, &v_nc, iters, false);
+            let f_c = try_time_sdpa(&q_c, &k_c, &v_c, iters, false);
+            let fb_nc = try_time_sdpa(&q_nc, &k_nc, &v_nc, iters, true);
+            let fb_c = try_time_sdpa(&q_c, &k_c, &v_c, iters, true);
+            let fmt = |opt: Option<f64>, mult: f64| match opt {
+                Some(ms) => format!("{ms:6.2}ms ({:5.1}TF)", (sdpa_fwd_flops * mult) / (ms * 1e9)),
+                None => "  INELIGIBLE     ".into(),
+            };
+            println!(
+                "    {name} | fwd(view)={} | fwd(contig)={} | f+b(view)={} | f+b(contig)={}",
+                fmt(f_nc, 1.0), fmt(f_c, 1.0), fmt(fb_nc, 3.0), fmt(fb_c, 3.0)
+            );
+        }
+        let _ = set_sdpa_backends(true, true, true, true);
+    }
+
+    // 3. Per-Component DenseAxialNet Profiling + Eager vs HIPGraph/CUDAGraph!
+    let cfg = DenseAxialConfig {
+        f_in: 80,
+        f_macro: 115,
+        n_sectors: 11,
+        seg_len: l,
+        warmup_bars: args.warmup_bars,
+        d_model: d,
+        n_heads: nh,
+        n_layers: args.n_layers,
+        n_latent_factors: 24,
+        dropout: 0.35,
+        dual_overnight: true,
+        latent_moe: false,
+        n_experts: 8,
+        use_cross_stock: true,
+        cross_stock_attn: false,
+        hybrid_cross_stock: false,
+    };
+    let vs = nn::VarStore::new(dev);
+    let model = DenseAxialNet::new(&vs.root(), &cfg);
+    let mut ema_vs = nn::VarStore::new(dev);
+    let _ema_model = DenseAxialNet::new(&ema_vs.root(), &cfg);
+    ema_vs.copy(&vs)?;
+    ema_vs.freeze();
+    let raw_vars: Vec<(String, Tensor)> = vs.variables().into_iter().collect();
+    let ema_map = ema_vs.variables();
+    let ema_pairs: Vec<(Tensor, Tensor)> = raw_vars
+        .iter()
+        .map(|(k, r)| (ema_map[k].shallow_clone(), r.shallow_clone()))
+        .collect();
+
+    let step_flops = model.est_step_flops(b, l, n);
+    let sup_bars = (l - args.warmup_bars).max(1);
+    let b_sup = b * sup_bars;
+    let bl = b * l;
+
+    let x_in = Tensor::randn([b, l, n, 80], (Kind::BFloat16, dev));
+    let x_macro = Tensor::randn([b, l, 115], (Kind::BFloat16, dev));
+    let is_ov = Tensor::zeros([b, l], (Kind::Bool, dev));
+    let sec_ids = Tensor::randint(11, [b, l, n], (Kind::Int64, dev));
+    let mask = Tensor::ones([b, l, n], (Kind::Bool, dev));
+    let yr = Tensor::randn([b_sup, n, N_HORIZONS_5M as i64], (Kind::Float, dev));
+    let ye = Tensor::randn([b_sup, n, N_HORIZONS_5M as i64], (Kind::Float, dev));
+    let yv = Tensor::ones([b_sup, n, N_HORIZONS_5M as i64], (Kind::Bool, dev));
+    let ylrv = Tensor::randn([b_sup, n, N_HORIZONS_5M as i64], (Kind::Float, dev)) * 0.2;
+    let sec_s = sec_ids.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n]);
+    let hw_vec_t = Tensor::from_slice(&LOSS_HW_INTRADAY).to_device(dev);
+    let hw_norm_1d = &hw_vec_t / hw_vec_t.sum(Kind::Float).clamp_min(1e-8);
+    let hw_norm_3d = hw_norm_1d.reshape([1, 1, N_HORIZONS_5M as i64]);
+    let hw_norm_4d = hw_norm_3d.unsqueeze(0);
+
+    // Component forward breakdown (no_grad)
+    println!("\n  [Component Forward Breakdown] (no_grad, total_step_flops={:.2} TFLOP):", step_flops / 1e12);
+    let macro_bl = x_macro.reshape([bl, 115]);
+    let sec_bl = sec_ids.reshape([bl, n]);
+    let mask_bl = mask.reshape([bl, n]);
+    let liq_w = Tensor::full([bl, n, 1], 0.5, (Kind::Float, dev));
+    let cache = CrossStockCache::new(&sec_bl, &mask_bl, &liq_w, 11, Kind::BFloat16);
+    let h_dummy_4d = Tensor::randn([b, l, n, d], (Kind::BFloat16, dev));
+    let h_dummy_bl = Tensor::randn([bl, n, d], (Kind::BFloat16, dev));
+    let cos = model.rope_cos.narrow(0, 0, l);
+    let sin = model.rope_sin.narrow(0, 0, l);
+
+    let cache_ms = time_gpu_ms(3, iters, || {
+        tch::no_grad(|| {
+            let _ = CrossStockCache::new(&sec_bl, &mask_bl, &liq_w, 11, Kind::BFloat16);
+        });
+    });
+    let cs_1l_ms = time_gpu_ms(3, iters, || {
+        tch::no_grad(|| {
+            if let Some(cs) = &model.blocks[0].cross_stock {
+                let _ = cs.forward(&h_dummy_bl, &cache, true);
+            }
+        });
+    });
+    let mlp_1l_ms = time_gpu_ms(3, iters, || {
+        tch::no_grad(|| {
+            let _ = model.blocks[0].ffn.forward(&h_dummy_bl, &macro_bl, true);
+        });
+    });
+    let blk_1l_ms = time_gpu_ms(3, iters, || {
+        tch::no_grad(|| {
+            let _ = model.blocks[0].forward(&h_dummy_4d, &macro_bl, &cache, &cos, &sin, None, true);
+        });
+    });
+    let attn_1l_ms = (blk_1l_ms - cs_1l_ms - mlp_1l_ms).max(0.0);
+    let full_fwd_ms = time_gpu_ms(3, iters, || {
+        tch::no_grad(|| {
+            let _ = model.forward(&x_in, &x_macro, &is_ov, &sec_ids, &mask, true);
+        });
+    });
+    let out_sample = tch::no_grad(|| model.forward(&x_in, &x_macro, &is_ov, &sec_ids, &mask, true));
+    let mu_s_d = out_sample.mu_z.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n, N_HORIZONS_5M as i64]);
+    let lrv_s_d = out_sample.pred_log_rv.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n, N_HORIZONS_5M as i64]);
+    let loss_fwd_ms = time_gpu_ms(3, iters, || {
+        tch::no_grad(|| {
+            let l1 = seg_within_sector_icir_loss(&mu_s_d, &yr, &sec_s, &yv, 11, b, sup_bars, &hw_norm_1d, 0.5, None);
+            let (l2, _) = seg_cs_icir_loss(&mu_s_d, &ye, &yv, b, sup_bars, &hw_norm_1d, 0.5, None);
+            let mf = yv.to_kind(Kind::Float) * &hw_norm_3d;
+            let l3 = (mu_s_d.huber_loss(&yr, tch::Reduction::None, 2.0) * &mf).sum(Kind::Float) / mf.sum(Kind::Float).clamp_min(1.0);
+            let l4 = hw_block_smoothness_loss(&mu_s_d, &yv, b, sup_bars, &hw_norm_4d);
+            let l5 = hw_qlike_vol_loss(&lrv_s_d, &ylrv, &yv, &hw_norm_3d);
+            let _ = l1 + l2 * 0.6 + l3 * 0.25 + l4 * 0.14 + l5 * 0.25;
+        });
+    });
+    println!("    CrossStockCache setup:          {:6.2} ms", cache_ms);
+    println!("    1x AxialBlock total:            {:6.2} ms  (x{} = {:6.2} ms)", blk_1l_ms, args.n_layers, blk_1l_ms * args.n_layers as f64);
+    println!("      - Temporal Attn (est):        {:6.2} ms  (x{} = {:6.2} ms)", attn_1l_ms, args.n_layers, attn_1l_ms * args.n_layers as f64);
+    println!("      - CrossStockBlock:            {:6.2} ms  (x{} = {:6.2} ms)", cs_1l_ms, args.n_layers, cs_1l_ms * args.n_layers as f64);
+    println!("      - DenseFilmMlp (ReLU^2):      {:6.2} ms  (x{} = {:6.2} ms)", mlp_1l_ms, args.n_layers, mlp_1l_ms * args.n_layers as f64);
+    println!("    Full Model Forward (train):     {:6.2} ms  ({:.1} TFLOPS fwd)", full_fwd_ms, (step_flops / 3.0) / (full_fwd_ms * 1e9));
+    println!("    Loss Forward (all 5 terms):     {:6.2} ms", loss_fwd_ms);
+
+    // Full Fwd+Loss+Bwd+Clip+Muon Eager vs Captured Graph!
+    let mut opt_eager = Muon::new_named(
+        &raw_vars,
+        MuonConfig {
+            lr: 3e-3,
+            adamw_lr: 5e-4,
+            orthogonalizer: Orthogonalizer::PolarExpress5,
+            cautious_weight_decay: true,
+            quiet: true,
+            capture_step_graphs: false,
+            ..Default::default()
+        },
+    );
+    let compute_loss = || {
+        let out = model.forward(&x_in, &x_macro, &is_ov, &sec_ids, &mask, true);
+        let mu_s = out.mu_z.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n, N_HORIZONS_5M as i64]);
+        let lrv_s = out.pred_log_rv.narrow(1, args.warmup_bars, sup_bars).reshape([b_sup, n, N_HORIZONS_5M as i64]);
+        let l_sec = seg_within_sector_icir_loss(&mu_s, &yr, &sec_s, &yv, 11, b, sup_bars, &hw_norm_1d, 0.5, None);
+        let (l_cs, _) = seg_cs_icir_loss(&mu_s, &ye, &yv, b, sup_bars, &hw_norm_1d, 0.5, None);
+        let mf = yv.to_kind(Kind::Float) * &hw_norm_3d;
+        let l_huber = (mu_s.huber_loss(&yr, tch::Reduction::None, 2.0) * &mf).sum(Kind::Float) / mf.sum(Kind::Float).clamp_min(1.0);
+        let l_smooth = hw_block_smoothness_loss(&mu_s, &yv, b, sup_bars, &hw_norm_4d);
+        let l_vol = hw_qlike_vol_loss(&lrv_s, &ylrv, &yv, &hw_norm_3d);
+        l_sec + l_cs * 0.6 + l_huber * 0.25 + l_smooth * 0.14 + l_vol * 0.25
+    };
+    let clip_grads = || {
+        tch::no_grad(|| {
+            let mut sq_t = Tensor::zeros([], (Kind::Float, dev));
+            for (_, p) in &raw_vars {
+                let g = p.grad();
+                if g.defined() {
+                    sq_t += g.square().sum(Kind::Float);
+                }
+            }
+            let sc = (sq_t.sqrt().clamp_min(1e-6).reciprocal() * 1.5).clamp_max(1.0);
+            for (_, p) in &raw_vars {
+                let mut g = p.grad();
+                if g.defined() {
+                    let _ = g.g_mul_(&sc);
+                }
+            }
+        });
+    };
+
+    let fb_eager_ms = time_gpu_ms(3, iters, || {
+        opt_eager.zero_grad();
+        let loss = compute_loss();
+        loss.backward();
+        clip_grads();
+    });
+    let muon_eager_ms = time_gpu_ms(3, iters, || {
+        opt_eager.step(StepKind::Primary);
+    });
+    let ema_ms = time_gpu_ms(3, iters, || {
+        tch::no_grad(|| {
+            for (pe, pr) in &ema_pairs {
+                let _ = pe.shallow_clone().lerp_(pr, 0.008);
+            }
+        });
+    });
+    let full_eager_ms = fb_eager_ms + muon_eager_ms + ema_ms;
+    println!("\n  [End-to-End Eager Step Breakdown]");
+    println!("    Fwd + Loss + Bwd + Clip (Eager): {:6.2} ms  ({:.1} TFLOPS)", fb_eager_ms, step_flops / (fb_eager_ms * 1e9));
+    println!("    NorMuon Step (Eager):            {:6.2} ms", muon_eager_ms);
+    println!("    EMA lerp_ loop (Eager):          {:6.2} ms", ema_ms);
+    println!("    TOTAL Eager Step:                {:6.2} ms  ({:.1} TFLOPS)", full_eager_ms, step_flops / (full_eager_ms * 1e9));
+
+    // Try HIPGraph / CUDAGraph capture of Fwd+Loss+Bwd+Clip + Muon capture_step_graphs!
+    let mut opt_graph = Muon::new_named(
+        &raw_vars,
+        MuonConfig {
+            lr: 3e-3,
+            adamw_lr: 5e-4,
+            orthogonalizer: Orthogonalizer::PolarExpress5,
+            cautious_weight_decay: true,
+            quiet: true,
+            capture_step_graphs: true,
+            ..Default::default()
+        },
+    );
+    if crate::torch::cuda::graph::CudaGraph::is_available() {
+        if let Ok(Some(graph)) = crate::torch::cuda::graph::CudaGraph::new(dev) {
+            let cap = graph.with_stream_scope(|g| {
+                for _ in 0..3 {
+                    opt_graph.zero_grad();
+                    let loss = compute_loss();
+                    loss.backward();
+                    clip_grads();
+                }
+                g.capture(|| {
+                    opt_graph.zero_grad();
+                    let loss = compute_loss();
+                    loss.backward();
+                    clip_grads();
+                })
+            });
+            match cap {
+                Ok(Ok(())) => {
+                    let fb_graph_ms = time_gpu_ms(3, iters, || {
+                        let _ = graph.with_stream_scope(|g| g.replay());
+                    });
+                    let muon_graph_ms = time_gpu_ms(3, iters, || {
+                        opt_graph.step(StepKind::Primary);
+                    });
+                    let full_graph_ms = fb_graph_ms + muon_graph_ms + ema_ms;
+                    println!("\n  [HIPGraph / CUDAGraph Captured Step]");
+                    println!("    Fwd + Loss + Bwd + Clip (GRAPH): {:6.2} ms  ({:.1} TFLOPS)", fb_graph_ms, step_flops / (fb_graph_ms * 1e9));
+                    println!("    NorMuon Step (GRAPH):            {:6.2} ms", muon_graph_ms);
+                    println!("    TOTAL Graph Step (+EMA):         {:6.2} ms  ({:.1} TFLOPS | {:.2}x speedup!)",
+                        full_graph_ms, step_flops / (full_graph_ms * 1e9), full_eager_ms / full_graph_ms);
+                }
+                Ok(Err(e)) => println!("  [HIP/CUDA Graph capture failed: {e}]"),
+                Err(e) => println!("  [HIP/CUDA Graph scope error: {e}]"),
+            }
+        }
     }
     Ok(())
 }

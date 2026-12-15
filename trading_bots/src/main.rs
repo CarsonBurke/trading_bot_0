@@ -104,6 +104,18 @@ enum Commands {
     TrainDenseAxial(torch::intraday_5m::dense_axial::DenseAxialTrainArgs),
     /// Evaluate a Dense-in-Time Axial Spatiotemporal checkpoint on validation or locked test.
     EvaluateDenseAxial(torch::intraday_5m::dense_axial::DenseAxialEvalArgs),
+    /// Micro-profile DenseAxialNet SDPA backends, component latencies, and HIPGraph/CUDAGraph speedup.
+    BenchmarkDenseAxial(torch::intraday_5m::dense_axial::DenseAxialBenchArgs),
+    /// Run 5-year expanding walk-forward (`2022–2026`) multi-day swing (`1d..20d`) Hybrid DenseAxialNet using 5m microstructure features.
+    SwingWf(torch::intraday_5m::swing_hybrid::SwingWfArgs),
+    /// Run 5-year expanding walk-forward (`2022–2026`) End-to-End Decision-Focused Neural Portfolio Engine (zero rules/patches).
+    SwingE2e(torch::intraday_5m::swing_e2e::SwingE2eArgs),
+    /// Run audited Point-in-Time ground-truth baselines (`SPY TR`, `3-Factor`, `CS-Ridge`, `LightGBM`, `DailyOnly`).
+    PitBaselines(torch::intraday_5m::eval_truth::PitBaselinesArgs),
+    /// Run Bitter-Lesson zero-crutch state-conditioned End-to-End Neural Trader on audited PIT corpus (5 seeds).
+    PureE2e(torch::intraday_5m::pure_e2e::PureE2eArgs),
+    /// Run native 5-minute bar NTP + multi-horizon MTP Foundation Model, forecast audit, and calibrated MPC trader.
+    NtpMtp(torch::intraday_5m::ntp_mtp::NtpMtpArgs),
     /// Benchmark complete long-history TimeXer training steps and GPU occupancy.
     BenchmarkTimexerSegment(torch::timexer_segment::benchmark::BenchmarkArgs),
     /// Attribute host batch assembly cost component by component, on the real corpus, CPU only.
@@ -1985,6 +1997,48 @@ async fn run() {
                 .await
                 .expect("DenseAxial evaluation panicked")
                 .expect("DenseAxial evaluation failed");
+        }
+        Some(Commands::BenchmarkDenseAxial(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::dense_axial::run_benchmark_dense_axial(args))
+                .await
+                .expect("DenseAxial benchmark panicked")
+                .expect("DenseAxial benchmark failed");
+        }
+        Some(Commands::SwingWf(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::swing_hybrid::run_swing_wf(args))
+                .await
+                .expect("SwingWf panicked")
+                .expect("SwingWf failed");
+        }
+        Some(Commands::SwingE2e(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::swing_e2e::run_swing_e2e(args))
+                .await
+                .expect("SwingE2e panicked")
+                .expect("SwingE2e failed");
+        }
+        Some(Commands::PitBaselines(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::eval_truth::run_pit_baselines(args))
+                .await
+                .expect("PitBaselines panicked")
+                .expect("PitBaselines failed");
+        }
+        Some(Commands::PureE2e(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::pure_e2e::run_pure_e2e(args))
+                .await
+                .expect("PureE2e panicked")
+                .expect("PureE2e failed");
+        }
+        Some(Commands::NtpMtp(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::ntp_mtp::run_ntp_mtp(args))
+                .await
+                .expect("NtpMtp panicked")
+                .expect("NtpMtp failed");
         }
         Some(Commands::BenchmarkTimexerSegment(args)) => {
             let args = args.clone();
