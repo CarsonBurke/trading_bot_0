@@ -1241,3 +1241,1099 @@ fk_loss_geometry_backward(const void *head, const void *targets,
         target_token_stride, target_channel_stride, target_bar_stride, cap, ln2,
         inverse_ln2, rounding, stream);
 }
+
+// =========================================================================
+// Fused Costate Bellman Target & MLP TD Training Kernels (CUDA + ROCm)
+// =========================================================================
+
+namespace {
+
+constexpr int kCostateMaxGrid = 256;
+
+__device__ __forceinline__ float smem_interp(const float *vals, int grid, float w_max,
+                                             float inv_step, float w) {
+    float pos = (w + w_max) * inv_step;
+    pos = fminf(fmaxf(pos, 0.0f), static_cast<float>(grid - 1));
+    float lo_f = fminf(fmaxf(floorf(pos), 0.0f), static_cast<float>(grid - 2));
+    float frac = pos - lo_f;
+    int lo = static_cast<int>(lo_f);
+    float v_lo = vals[lo];
+    float v_hi = vals[lo + 1];
+    return v_lo + (v_hi - v_lo) * frac;
+}
+
+__device__ __forceinline__ float softplus_fp32(float x) {
+    return (x > 20.0f) ? x : log1pf(expf(x));
+}
+
+__device__ __forceinline__ float sigmoid_fp32(float x) {
+    if (x >= 0.0f) {
+        return 1.0f / (1.0f + expf(-x));
+    }
+    float e = expf(x);
+    return e / (1.0f + e);
+}
+
+__global__ void costate_bellman_target_kernel(
+    const float *__restrict__ psi1, const float *__restrict__ hold1,
+    const float *__restrict__ drift, const uint8_t *__restrict__ next_ok,
+    const float *__restrict__ c1, const float *__restrict__ c32,
+    const float *__restrict__ reward, const float *__restrict__ kappa,
+    const float *__restrict__ borrow, const float *__restrict__ sigma,
+    float *__restrict__ y_psi_out, float *__restrict__ y_hold_out,
+    int64_t batch, int grid, float w_max, float step, float inv_step,
+    float psi_unit, float w_cap, int normalize_psi) {
+    __shared__ float s_psi[kCostateMaxGrid];
+    __shared__ float s_hold[kCostateMaxGrid];
+    const int k = threadIdx.x;
+    const int center = grid / 2;
+    const float w = (k == center && (grid & 1) == 1)
+                        ? 0.0f
+                        : static_cast<float>(-static_cast<double>(w_max) +
+                                             static_cast<double>(k) * (2.0 * static_cast<double>(w_max) /
+                                                                       static_cast<double>(grid - 1)));
+    const float sign_w = (w > 0.0f) ? 1.0f : (w < 0.0f ? -1.0f : 0.0f);
+    const float is_short = (w < 0.0f) ? 1.0f : 0.0f;
+
+    for (int64_t b = blockIdx.x; b < batch; b += gridDim.x) {
+        const int64_t base = b * static_cast<int64_t>(grid);
+        if (k < grid) {
+            s_psi[k] = psi1[base + k];
+            s_hold[k] = hold1[base + k];
+        }
+        __syncthreads();
+
+        if (k < grid) {
+            const float g = drift[b];
+            const bool ok = (next_ok[b] != 0);
+            const float c = c1[b];
+            const float c32_15 = 1.5f * c32[b];
+            const float wg = w * g;
+            const float psi_at = smem_interp(s_psi, grid, w_max, inv_step, wg);
+            const float hold_at = smem_interp(s_hold, grid, w_max, inv_step, wg);
+
+            float cont;
+            if (!ok) {
+                cont = -(c + sqrtf(fabsf(wg)) * c32_15) * g * sign_w;
+            } else {
+                int dir = 0;
+                if (wg > w_cap) {
+                    dir = -1;
+                } else if (wg < -w_cap) {
+                    dir = 1;
+                } else if (psi_at > c) {
+                    dir = 1;
+                } else if (psi_at < -c) {
+                    dir = -1;
+                }
+                float v_prime;
+                if (dir == 0) {
+                    v_prime = psi_at;
+                } else {
+                    const float side = static_cast<float>(dir);
+                    float lo = fminf(fmaxf(wg, -w_cap), w_cap);
+                    float hi = side * w_cap;
+#pragma unroll 4
+                    for (int it = 0; it < 24; ++it) {
+                        const float mid = 0.5f * (lo + hi);
+                        const float mc = c + sqrtf(fabsf(mid - wg)) * c32_15;
+                        const float pm = smem_interp(s_psi, grid, w_max, inv_step, mid);
+                        if (pm * side >= mc) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    v_prime = (c + sqrtf(fabsf(lo - wg)) * c32_15) * side;
+                }
+                cont = v_prime * g;
+            }
+
+            float y_psi = reward[b] - kappa[b] * w + borrow[b] * is_short + cont;
+            if (normalize_psi) {
+                y_psi /= (sigma[b] * psi_unit);
+            }
+            const float inside = (ok && fabsf(psi_at) < c) ? 1.0f : 0.0f;
+            const float y_hold = 1.0f + g * inside * hold_at;
+            y_psi_out[base + k] = y_psi;
+            y_hold_out[base + k] = y_hold;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void gather_costate_batch_kernel(
+    const float *__restrict__ x_norm, const float *__restrict__ y_psi_norm,
+    const float *__restrict__ y_hold, const int64_t *__restrict__ idx_all,
+    const int32_t *__restrict__ d_step_local,
+    float *__restrict__ x_b, float *__restrict__ y_psi_b, float *__restrict__ y_hold_b,
+    float *__restrict__ loss_out, int64_t batch, int64_t n_feat, int64_t grid) {
+    if (blockIdx.x == 0 && threadIdx.x == 0 && loss_out != nullptr) {
+        *loss_out = 0.0f;
+    }
+    const int64_t step = static_cast<int64_t>(*d_step_local);
+    const int64_t *row_idx = idx_all + step * batch;
+    const int64_t total_cols = n_feat + 2 * grid;
+    const int64_t tid = threadIdx.x;
+    for (int64_t b = blockIdx.x; b < batch; b += gridDim.x) {
+        const int64_t src = row_idx[b];
+        for (int64_t c = tid; c < total_cols; c += blockDim.x) {
+            if (c < n_feat) {
+                x_b[b * n_feat + c] = x_norm[src * n_feat + c];
+            } else if (c < n_feat + grid) {
+                const int64_t k = c - n_feat;
+                y_psi_b[b * grid + k] = y_psi_norm[src * grid + k];
+            } else {
+                const int64_t k = c - n_feat - grid;
+                y_hold_b[b * grid + k] = y_hold[src * grid + k];
+            }
+        }
+    }
+}
+
+__global__ void gelu_fwd_fp32_kernel(const float *__restrict__ x, float *__restrict__ y,
+                                     int64_t count) {
+    constexpr float kInvSqrt2 = 0.70710678118654752440f;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        const float v = x[i];
+        y[i] = 0.5f * v * (1.0f + erff(v * kInvSqrt2));
+    }
+}
+
+__global__ void gelu_bwd_fp32_kernel(const float *__restrict__ x,
+                                     const float *__restrict__ dy,
+                                     float *__restrict__ dx, int64_t count) {
+    constexpr float kInvSqrt2 = 0.70710678118654752440f;
+    constexpr float kInvSqrt2Pi = 0.39894228040143267794f;
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < count; i += stride) {
+        const float v = x[i];
+        const float cdf = 0.5f * (1.0f + erff(v * kInvSqrt2));
+        const float pdf = kInvSqrt2Pi * expf(-0.5f * v * v);
+        dx[i] = dy[i] * (cdf + v * pdf);
+    }
+}
+
+__global__ void costate_head_loss_bwd_kernel(
+    const float *__restrict__ out, const float *__restrict__ y_psi_norm,
+    const float *__restrict__ y_hold, float *__restrict__ d_out,
+    float *__restrict__ loss_out, int64_t batch, int grid) {
+    __shared__ float s_scan[kCostateMaxGrid];
+    __shared__ float s_loss[kCostateMaxGrid];
+    const int tid = threadIdx.x;
+    const int center = grid / 2;
+    const float inv_bg = 1.0f / static_cast<float>(batch * static_cast<int64_t>(grid));
+    const float hold_grad_scale = (2.0f * 10.0f / 900.0f) * inv_bg;
+
+    for (int64_t b = blockIdx.x; b < batch; b += gridDim.x) {
+        const int64_t out_base = b * static_cast<int64_t>(2 * grid);
+        const int64_t tgt_base = b * static_cast<int64_t>(grid);
+
+        float u_psi = 0.0f;
+        float u_hold = 0.0f;
+        if (tid < grid) {
+            u_psi = out[out_base + tid];
+            u_hold = out[out_base + grid + tid];
+        }
+        s_scan[tid] = (tid > 0 && tid < grid) ? softplus_fp32(u_psi - 2.0f) : 0.0f;
+        __syncthreads();
+
+        // Hillis-Steele inclusive prefix sum over blockDim.x (128 or 256).
+        for (int offset = 1; offset < blockDim.x; offset <<= 1) {
+            float v = (tid >= offset) ? s_scan[tid - offset] : 0.0f;
+            __syncthreads();
+            s_scan[tid] += v;
+            __syncthreads();
+        }
+
+        float err_psi = 0.0f;
+        float err_hold = 0.0f;
+        float hold_val = 0.0f;
+        float y_h = 0.0f;
+        if (tid < grid) {
+            const float level = out[out_base];
+            const float cum_center = s_scan[center];
+            const float psi_norm = level + (cum_center - s_scan[tid]);
+            err_psi = psi_norm - y_psi_norm[tgt_base + tid];
+            hold_val = 1.0f + 10.0f * softplus_fp32(u_hold);
+            y_h = y_hold[tgt_base + tid];
+            err_hold = (hold_val - y_h) * (1.0f / 30.0f);
+        }
+
+        if (loss_out != nullptr) {
+            s_loss[tid] = (tid < grid) ? (err_psi * err_psi + err_hold * err_hold) : 0.0f;
+            __syncthreads();
+            for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_loss[tid] += s_loss[tid + stride];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                atomicAdd(loss_out, s_loss[0] * inv_bg);
+            }
+        }
+
+        // Backward prefix sum of e_k = 2 * inv_bg * err_psi.
+        s_scan[tid] = (tid < grid) ? (2.0f * inv_bg * err_psi) : 0.0f;
+        __syncthreads();
+        for (int offset = 1; offset < blockDim.x; offset <<= 1) {
+            float v = (tid >= offset) ? s_scan[tid - offset] : 0.0f;
+            __syncthreads();
+            s_scan[tid] += v;
+            __syncthreads();
+        }
+
+        if (tid < grid) {
+            const float total_e = s_scan[grid - 1];
+            if (tid == 0) {
+                d_out[out_base] = total_e;
+            } else {
+                const float g_dec = (tid <= center)
+                                        ? s_scan[tid - 1]
+                                        : -(total_e - s_scan[tid - 1]);
+                d_out[out_base + tid] = g_dec * sigmoid_fp32(u_psi - 2.0f);
+            }
+            d_out[out_base + grid + tid] =
+                hold_grad_scale * (hold_val - y_h) * sigmoid_fp32(u_hold);
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void bias_colsum_fp32_kernel(const float *__restrict__ mat,
+                                        float *__restrict__ out, int64_t batch,
+                                        int64_t cols) {
+    __shared__ float s_sum[256];
+    const int64_t col = blockIdx.x;
+    if (col >= cols) {
+        return;
+    }
+    float acc = 0.0f;
+    for (int64_t b = threadIdx.x; b < batch; b += blockDim.x) {
+        acc += mat[b * cols + col];
+    }
+    s_sum[threadIdx.x] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) {
+            s_sum[threadIdx.x] += s_sum[threadIdx.x + stride];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        out[col] = s_sum[0];
+    }
+}
+
+struct AdamW6Args {
+    float *p[6];
+    const float *g[6];
+    float *m[6];
+    float *v[6];
+    int64_t offsets[7];
+};
+
+__global__ void adamw_multi6_fp32_kernel(AdamW6Args args,
+                                         const int32_t *__restrict__ d_adam_step,
+                                         float lr, float beta1, float beta2, float eps,
+                                         float wd) {
+    const float step_f = static_cast<float>(*d_adam_step);
+    const float bc1 = 1.0f - powf(beta1, step_f);
+    const float bc2 = 1.0f - powf(beta2, step_f);
+    const float step_size = lr / bc1;
+    const float inv_sqrt_bc2 = rsqrtf(bc2);
+    const float wd_scale = 1.0f - lr * wd;
+    const float one_m_b1 = 1.0f - beta1;
+    const float one_m_b2 = 1.0f - beta2;
+    const int64_t total = args.offsets[6];
+    const int64_t stride = static_cast<int64_t>(blockDim.x) * gridDim.x;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < total; idx += stride) {
+        int t = 0;
+#pragma unroll
+        for (int k = 1; k < 6; ++k) {
+            if (idx >= args.offsets[k]) {
+                t = k;
+            }
+        }
+        const int64_t local = idx - args.offsets[t];
+        float p_val = args.p[t][local] * wd_scale;
+        const float g_val = args.g[t][local];
+        const float m_val = beta1 * args.m[t][local] + one_m_b1 * g_val;
+        const float v_val = beta2 * args.v[t][local] + one_m_b2 * g_val * g_val;
+        args.m[t][local] = m_val;
+        args.v[t][local] = v_val;
+        p_val -= step_size * m_val / (sqrtf(v_val) * inv_sqrt_bc2 + eps);
+        args.p[t][local] = p_val;
+    }
+}
+
+__global__ void inc_counters_kernel(int32_t *d_step_local, int32_t *d_adam_step) {
+    if (threadIdx.x == 0 && blockIdx.x == 0) {
+        if (d_step_local != nullptr) {
+            *d_step_local += 1;
+        }
+        if (d_adam_step != nullptr) {
+            *d_adam_step += 1;
+        }
+    }
+}
+
+__global__ void gather_rows_fp32_kernel(const float *__restrict__ src,
+                                        const int64_t *__restrict__ idx,
+                                        float *__restrict__ dst,
+                                        float *__restrict__ loss_out,
+                                        int64_t n_rows, int64_t n_cols) {
+    if (blockIdx.x == 0 && threadIdx.x == 0 && loss_out != nullptr) {
+        *loss_out = 0.0f;
+    }
+    const int64_t tid = threadIdx.x;
+    for (int64_t r = blockIdx.x; r < n_rows; r += gridDim.x) {
+        const int64_t s = idx[r];
+        const float *src_row = src + s * n_cols;
+        float *dst_row = dst + r * n_cols;
+        for (int64_t c = tid; c < n_cols; c += blockDim.x) {
+            dst_row[c] = src_row[c];
+        }
+    }
+}
+
+__global__ void costate_head_bellman_round_kernel(
+    const float *__restrict__ tgt_out, const int64_t *__restrict__ idx_flat,
+    const float *__restrict__ sigma_next, const float *__restrict__ shadow_long,
+    const float *__restrict__ shadow_short, const float *__restrict__ drift,
+    const uint8_t *__restrict__ next_ok, const float *__restrict__ c1,
+    const float *__restrict__ c32, const float *__restrict__ reward,
+    const float *__restrict__ kappa, const float *__restrict__ borrow,
+    const float *__restrict__ sigma_cur, const float *__restrict__ w_cap_arr,
+    float *__restrict__ y_psi_out, float *__restrict__ y_hold_out,
+    int64_t n_rows, int grid, float w_max, float inv_step, float psi_unit) {
+    __shared__ float s_scan[kCostateMaxGrid];
+    __shared__ float s_psi[kCostateMaxGrid];
+    __shared__ float s_hold[kCostateMaxGrid];
+    const int k = threadIdx.x;
+    const int center = grid / 2;
+    const float w = (k == center && (grid & 1) == 1)
+                        ? 0.0f
+                        : static_cast<float>(-static_cast<double>(w_max) +
+                                             static_cast<double>(k) * (2.0 * static_cast<double>(w_max) /
+                                                                       static_cast<double>(grid - 1)));
+    const float sign_w = (w > 0.0f) ? 1.0f : (w < 0.0f ? -1.0f : 0.0f);
+    const float is_short = (w < 0.0f) ? 1.0f : 0.0f;
+    const bool w_ge_0 = (w >= 0.0f);
+
+    for (int64_t r = blockIdx.x; r < n_rows; r += gridDim.x) {
+        const int64_t out_base = r * static_cast<int64_t>(2 * grid);
+        const int64_t tgt_base = r * static_cast<int64_t>(grid);
+        const int64_t row = idx_flat[r];
+
+        float u_psi = 0.0f;
+        float u_hold = 0.0f;
+        if (k < grid) {
+            u_psi = tgt_out[out_base + k];
+            u_hold = tgt_out[out_base + grid + k];
+        }
+        s_scan[k] = (k > 0 && k < grid) ? softplus_fp32(u_psi - 2.0f) : 0.0f;
+        __syncthreads();
+
+        for (int offset = 1; offset < blockDim.x; offset <<= 1) {
+            float v = (k >= offset) ? s_scan[k - offset] : 0.0f;
+            __syncthreads();
+            s_scan[k] += v;
+            __syncthreads();
+        }
+
+        if (k < grid) {
+            const float level = tgt_out[out_base];
+            const float psi_norm = level + (s_scan[center] - s_scan[k]);
+            const float flow = w_ge_0 ? shadow_long[row] : shadow_short[row];
+            s_psi[k] = psi_norm * sigma_next[row] * psi_unit - flow;
+            s_hold[k] = 1.0f + 10.0f * softplus_fp32(u_hold);
+        }
+        __syncthreads();
+
+        if (k < grid) {
+            const float g = drift[row];
+            const bool ok = (next_ok[row] != 0);
+            const float c = c1[row];
+            const float c32_15 = 1.5f * c32[row];
+            const float w_cap = w_cap_arr[row];
+            const float wg = w * g;
+            const float psi_at = smem_interp(s_psi, grid, w_max, inv_step, wg);
+            const float hold_at = smem_interp(s_hold, grid, w_max, inv_step, wg);
+
+            float cont;
+            if (!ok) {
+                cont = -(c + sqrtf(fabsf(wg)) * c32_15) * g * sign_w;
+            } else {
+                int dir = 0;
+                if (wg > w_cap) {
+                    dir = -1;
+                } else if (wg < -w_cap) {
+                    dir = 1;
+                } else if (psi_at > c) {
+                    dir = 1;
+                } else if (psi_at < -c) {
+                    dir = -1;
+                }
+                float v_prime;
+                if (dir == 0) {
+                    v_prime = psi_at;
+                } else {
+                    const float side = static_cast<float>(dir);
+                    float lo = fminf(fmaxf(wg, -w_cap), w_cap);
+                    float hi = side * w_cap;
+#pragma unroll 4
+                    for (int it = 0; it < 24; ++it) {
+                        const float mid = 0.5f * (lo + hi);
+                        const float mc = c + sqrtf(fabsf(mid - wg)) * c32_15;
+                        const float pm = smem_interp(s_psi, grid, w_max, inv_step, mid);
+                        if (pm * side >= mc) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    v_prime = (c + sqrtf(fabsf(lo - wg)) * c32_15) * side;
+                }
+                cont = v_prime * g;
+            }
+
+            const float y_psi = (reward[row] - kappa[row] * w + borrow[row] * is_short + cont) /
+                                (sigma_cur[row] * psi_unit);
+            const float inside = (ok && fabsf(psi_at) < c) ? 1.0f : 0.0f;
+            const float y_hold = 1.0f + g * inside * hold_at;
+            y_psi_out[tgt_base + k] = y_psi;
+            y_hold_out[tgt_base + k] = y_hold;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void res_costate_head_loss_bwd_kernel(
+    const float *__restrict__ out, const float *__restrict__ y_cont_norm,
+    float *__restrict__ d_out, float *__restrict__ loss_out,
+    int64_t batch, int grid) {
+    __shared__ float s_scan[kCostateMaxGrid];
+    __shared__ float s_loss[kCostateMaxGrid];
+    const int tid = threadIdx.x;
+    const int center = grid / 2;
+    const float inv_bg = 1.0f / static_cast<float>(batch * static_cast<int64_t>(grid));
+
+    for (int64_t b = blockIdx.x; b < batch; b += gridDim.x) {
+        const int64_t base = b * static_cast<int64_t>(grid);
+        float u = 0.0f;
+        if (tid < grid) {
+            u = out[base + tid];
+        }
+        s_scan[tid] = (tid > 0 && tid < grid) ? softplus_fp32(u - 4.0f) : 0.0f;
+        __syncthreads();
+
+        for (int offset = 1; offset < blockDim.x; offset <<= 1) {
+            float v = (tid >= offset) ? s_scan[tid - offset] : 0.0f;
+            __syncthreads();
+            s_scan[tid] += v;
+            __syncthreads();
+        }
+
+        float err = 0.0f;
+        if (tid < grid) {
+            const float level = out[base];
+            const float c_tilde = level + (s_scan[center] - s_scan[tid]);
+            err = c_tilde - y_cont_norm[base + tid];
+        }
+
+        if (loss_out != nullptr) {
+            s_loss[tid] = (tid < grid) ? (err * err) : 0.0f;
+            __syncthreads();
+            for (int stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
+                if (tid < stride) {
+                    s_loss[tid] += s_loss[tid + stride];
+                }
+                __syncthreads();
+            }
+            if (tid == 0) {
+                atomicAdd(loss_out, s_loss[0] * inv_bg);
+            }
+        }
+
+        s_scan[tid] = (tid < grid) ? (2.0f * inv_bg * err) : 0.0f;
+        __syncthreads();
+        for (int offset = 1; offset < blockDim.x; offset <<= 1) {
+            float v = (tid >= offset) ? s_scan[tid - offset] : 0.0f;
+            __syncthreads();
+            s_scan[tid] += v;
+            __syncthreads();
+        }
+
+        if (tid < grid) {
+            const float total_e = s_scan[grid - 1];
+            if (tid == 0) {
+                d_out[base] = total_e;
+            } else {
+                const float g_dec = (tid <= center)
+                                        ? s_scan[tid - 1]
+                                        : -(total_e - s_scan[tid - 1]);
+                d_out[base + tid] = g_dec * sigmoid_fp32(u - 4.0f);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void res_costate_head_bellman_round_kernel(
+    const float *__restrict__ tgt_out, const int64_t *__restrict__ idx_flat,
+    const float *__restrict__ r_nxt_arr, const float *__restrict__ kap_nxt_arr,
+    const float *__restrict__ bor_nxt_arr, const float *__restrict__ scale_nxt_arr,
+    const float *__restrict__ drift, const uint8_t *__restrict__ next_ok,
+    const float *__restrict__ c1_nxt_arr, const float *__restrict__ c32_nxt_arr,
+    const float *__restrict__ scale_cur_arr, const float *__restrict__ w_cap_arr,
+    float *__restrict__ y_cont_out,
+    int64_t n_rows, int grid, float w_max, float inv_step) {
+    __shared__ float s_scan[kCostateMaxGrid];
+    __shared__ float s_cont_nxt[kCostateMaxGrid];
+    const int k = threadIdx.x;
+    const int center = grid / 2;
+    const float w = (k == center && (grid & 1) == 1)
+                        ? 0.0f
+                        : static_cast<float>(-static_cast<double>(w_max) +
+                                             static_cast<double>(k) * (2.0 * static_cast<double>(w_max) /
+                                                                       static_cast<double>(grid - 1)));
+    const float sign_w = (w > 0.0f) ? 1.0f : (w < 0.0f ? -1.0f : 0.0f);
+
+    for (int64_t r = blockIdx.x; r < n_rows; r += gridDim.x) {
+        const int64_t base = r * static_cast<int64_t>(grid);
+        const int64_t row = idx_flat[r];
+
+        float u = 0.0f;
+        if (k < grid) {
+            u = tgt_out[base + k];
+        }
+        s_scan[k] = (k > 0 && k < grid) ? softplus_fp32(u - 4.0f) : 0.0f;
+        __syncthreads();
+
+        for (int offset = 1; offset < blockDim.x; offset <<= 1) {
+            float v = (k >= offset) ? s_scan[k - offset] : 0.0f;
+            __syncthreads();
+            s_scan[k] += v;
+            __syncthreads();
+        }
+
+        if (k < grid) {
+            const float level = tgt_out[base];
+            const float c_tilde = level + (s_scan[center] - s_scan[k]);
+            s_cont_nxt[k] = c_tilde * scale_nxt_arr[row];
+        }
+        __syncthreads();
+
+        if (k < grid) {
+            const float g = drift[row];
+            const bool ok = (next_ok[row] != 0);
+            const float c1 = c1_nxt_arr[row];
+            const float c32_15 = 1.5f * c32_nxt_arr[row];
+            const float w_cap = w_cap_arr[row];
+            const float rn = r_nxt_arr[row];
+            const float kn = kap_nxt_arr[row];
+            const float bn = bor_nxt_arr[row];
+            const float wg = w * g;
+
+            auto psi_nxt = [&](float ww, bool short_at_zero) -> float {
+                const float is_s = (ww < 0.0f || (ww == 0.0f && short_at_zero)) ? 1.0f : 0.0f;
+                return rn - kn * ww + bn * is_s + smem_interp(s_cont_nxt, grid, w_max, inv_step, ww);
+            };
+
+            float cont;
+            if (!ok) {
+                cont = -(c1 + sqrtf(fabsf(wg)) * c32_15) * g * sign_w;
+            } else {
+                int dir = 0;
+                float v_prime = 0.0f;
+                if (wg > w_cap) {
+                    dir = -1;
+                } else if (wg < -w_cap) {
+                    dir = 1;
+                } else if (wg > 0.0f) {
+                    const float p0 = psi_nxt(wg, false);
+                    if (p0 > c1) {
+                        dir = 1;
+                    } else if (p0 < -c1) {
+                        dir = -1;
+                    } else {
+                        v_prime = p0;
+                    }
+                } else if (wg < 0.0f) {
+                    const float p0 = psi_nxt(wg, true);
+                    if (p0 > c1) {
+                        dir = 1;
+                    } else if (p0 < -c1) {
+                        dir = -1;
+                    } else {
+                        v_prime = p0;
+                    }
+                } else {
+                    const float p_plus = psi_nxt(0.0f, false);
+                    const float p_minus = psi_nxt(0.0f, true);
+                    if (p_plus > c1) {
+                        dir = 1;
+                    } else if (p_minus < -c1) {
+                        dir = -1;
+                    } else {
+                        v_prime = fminf(fmaxf(0.5f * (p_plus + p_minus), -c1), c1);
+                    }
+                }
+                if (dir != 0) {
+                    const float side = static_cast<float>(dir);
+                    const bool short_zero = (dir < 0);
+                    float lo = fminf(fmaxf(wg, -w_cap), w_cap);
+                    float hi = side * w_cap;
+#pragma unroll 4
+                    for (int it = 0; it < 24; ++it) {
+                        const float mid = 0.5f * (lo + hi);
+                        const float mc = c1 + sqrtf(fabsf(mid - wg)) * c32_15;
+                        const float pm = psi_nxt(mid, short_zero);
+                        if (pm * side >= mc) {
+                            lo = mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    v_prime = (c1 + sqrtf(fabsf(lo - wg)) * c32_15) * side;
+                }
+                cont = v_prime * g;
+            }
+            y_cont_out[base + k] = cont / scale_cur_arr[row];
+        }
+        __syncthreads();
+    }
+}
+
+} // namespace
+
+extern "C" int fk_costate_bellman_target(
+    const float *psi1, const float *hold1, const float *drift,
+    const uint8_t *next_ok, const float *c1, const float *c32,
+    const float *reward, const float *kappa, const float *borrow,
+    const float *sigma, float *y_psi_out, float *y_hold_out,
+    int64_t batch, int grid, float w_max, float psi_unit, float w_cap,
+    int normalize_psi, void *stream) {
+    if (batch <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (grid < 2 || grid > kCostateMaxGrid) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int threads = (grid <= 128) ? 128 : 256;
+    const int64_t blocks = batch < 65535 ? batch : 65535;
+    const float step = static_cast<float>((2.0 * static_cast<double>(w_max)) / static_cast<double>(grid - 1));
+    const float inv_step = static_cast<float>(static_cast<double>(grid - 1) / (2.0 * static_cast<double>(w_max)));
+    costate_bellman_target_kernel<<<static_cast<unsigned int>(blocks), threads, 0,
+                                    static_cast<cudaStream_t>(stream)>>>(
+        psi1, hold1, drift, next_ok, c1, c32, reward, kappa, borrow, sigma,
+        y_psi_out, y_hold_out, batch, grid, w_max, step, inv_step, psi_unit,
+        w_cap, normalize_psi);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_gather_costate_batch(
+    const float *x_norm, const float *y_psi_norm, const float *y_hold,
+    const int64_t *idx_all, const int32_t *d_step_local,
+    float *x_b, float *y_psi_b, float *y_hold_b, float *loss_out,
+    int64_t batch, int64_t n_feat, int64_t grid, void *stream) {
+    if (batch <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int64_t blocks = batch < 65535 ? batch : 65535;
+    gather_costate_batch_kernel<<<static_cast<unsigned int>(blocks), 256, 0,
+                                  static_cast<cudaStream_t>(stream)>>>(
+        x_norm, y_psi_norm, y_hold, idx_all, d_step_local, x_b, y_psi_b,
+        y_hold_b, loss_out, batch, n_feat, grid);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_gelu_fwd_fp32(const float *x, float *y, int64_t count,
+                                void *stream) {
+    if (count <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    gelu_fwd_fp32_kernel<<<static_cast<unsigned int>(grid_for(count)), kThreads, 0,
+                           static_cast<cudaStream_t>(stream)>>>(x, y, count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_gelu_bwd_fp32(const float *x, const float *dy, float *dx,
+                                int64_t count, void *stream) {
+    if (count <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    gelu_bwd_fp32_kernel<<<static_cast<unsigned int>(grid_for(count)), kThreads, 0,
+                           static_cast<cudaStream_t>(stream)>>>(x, dy, dx, count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_costate_head_loss_bwd(const float *out, const float *y_psi_norm,
+                                        const float *y_hold, float *d_out,
+                                        float *loss_out, int64_t batch, int grid,
+                                        void *stream) {
+    if (batch <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (grid < 2 || grid > kCostateMaxGrid) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int threads = (grid <= 128) ? 128 : 256;
+    const int64_t blocks = batch < 65535 ? batch : 65535;
+    costate_head_loss_bwd_kernel<<<static_cast<unsigned int>(blocks), threads, 0,
+                                   static_cast<cudaStream_t>(stream)>>>(
+        out, y_psi_norm, y_hold, d_out, loss_out, batch, grid);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_bias_colsum_fp32(const float *mat, float *out, int64_t batch,
+                                   int64_t cols, void *stream) {
+    if (cols <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    bias_colsum_fp32_kernel<<<static_cast<unsigned int>(cols), 256, 0,
+                              static_cast<cudaStream_t>(stream)>>>(mat, out, batch, cols);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_adamw_multi6_fp32(
+    float *p0, const float *g0, float *m0, float *v0, int64_t n0,
+    float *p1, const float *g1, float *m1, float *v1, int64_t n1,
+    float *p2, const float *g2, float *m2, float *v2, int64_t n2,
+    float *p3, const float *g3, float *m3, float *v3, int64_t n3,
+    float *p4, const float *g4, float *m4, float *v4, int64_t n4,
+    float *p5, const float *g5, float *m5, float *v5, int64_t n5,
+    const int32_t *d_adam_step, float lr, float beta1, float beta2, float eps,
+    float wd, void *stream) {
+    AdamW6Args args;
+    args.p[0] = p0; args.g[0] = g0; args.m[0] = m0; args.v[0] = v0;
+    args.p[1] = p1; args.g[1] = g1; args.m[1] = m1; args.v[1] = v1;
+    args.p[2] = p2; args.g[2] = g2; args.m[2] = m2; args.v[2] = v2;
+    args.p[3] = p3; args.g[3] = g3; args.m[3] = m3; args.v[3] = v3;
+    args.p[4] = p4; args.g[4] = g4; args.m[4] = m4; args.v[4] = v4;
+    args.p[5] = p5; args.g[5] = g5; args.m[5] = m5; args.v[5] = v5;
+    args.offsets[0] = 0;
+    args.offsets[1] = n0;
+    args.offsets[2] = args.offsets[1] + n1;
+    args.offsets[3] = args.offsets[2] + n2;
+    args.offsets[4] = args.offsets[3] + n3;
+    args.offsets[5] = args.offsets[4] + n4;
+    args.offsets[6] = args.offsets[5] + n5;
+    const int64_t total = args.offsets[6];
+    if (total <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    adamw_multi6_fp32_kernel<<<static_cast<unsigned int>(grid_for(total)), kThreads, 0,
+                               static_cast<cudaStream_t>(stream)>>>(
+        args, d_adam_step, lr, beta1, beta2, eps, wd);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_inc_counters(int32_t *d_step_local, int32_t *d_adam_step,
+                               void *stream) {
+    inc_counters_kernel<<<1, 1, 0, static_cast<cudaStream_t>(stream)>>>(d_step_local,
+                                                                        d_adam_step);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_gather_rows_fp32(const float *src, const int64_t *idx, float *dst,
+                                   float *loss_out, int64_t n_rows, int64_t n_cols,
+                                   void *stream) {
+    if (n_rows <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    const int threads = (n_cols <= 128) ? 128 : 256;
+    const int64_t blocks = n_rows < 65535 ? n_rows : 65535;
+    gather_rows_fp32_kernel<<<static_cast<unsigned int>(blocks), threads, 0,
+                              static_cast<cudaStream_t>(stream)>>>(
+        src, idx, dst, loss_out, n_rows, n_cols);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_costate_head_bellman_round(
+    const float *tgt_out, const int64_t *idx_flat,
+    const float *sigma_next, const float *shadow_long, const float *shadow_short,
+    const float *drift, const uint8_t *next_ok, const float *c1, const float *c32,
+    const float *reward, const float *kappa, const float *borrow,
+    const float *sigma_cur, const float *w_cap_arr,
+    float *y_psi_out, float *y_hold_out,
+    int64_t n_rows, int grid, float w_max, float psi_unit, void *stream) {
+    if (n_rows <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (grid < 2 || grid > kCostateMaxGrid) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int threads = (grid <= 128) ? 128 : 256;
+    const int64_t blocks = n_rows < 65535 ? n_rows : 65535;
+    const float inv_step = static_cast<float>(static_cast<double>(grid - 1) / (2.0 * static_cast<double>(w_max)));
+    costate_head_bellman_round_kernel<<<static_cast<unsigned int>(blocks), threads, 0,
+                                        static_cast<cudaStream_t>(stream)>>>(
+        tgt_out, idx_flat, sigma_next, shadow_long, shadow_short, drift, next_ok,
+        c1, c32, reward, kappa, borrow, sigma_cur, w_cap_arr, y_psi_out, y_hold_out,
+        n_rows, grid, w_max, inv_step, psi_unit);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_res_costate_head_loss_bwd(
+    const float *out, const float *y_cont_norm, float *d_out, float *loss_out,
+    int64_t batch, int grid, void *stream) {
+    if (batch <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (grid < 2 || grid > kCostateMaxGrid) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int threads = (grid <= 128) ? 128 : 256;
+    const int64_t blocks = batch < 65535 ? batch : 65535;
+    res_costate_head_loss_bwd_kernel<<<static_cast<unsigned int>(blocks), threads, 0,
+                                       static_cast<cudaStream_t>(stream)>>>(
+        out, y_cont_norm, d_out, loss_out, batch, grid);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int fk_res_costate_head_bellman_round(
+    const float *tgt_out, const int64_t *idx_flat,
+    const float *r_nxt, const float *kap_nxt, const float *bor_nxt,
+    const float *scale_nxt, const float *drift, const uint8_t *next_ok,
+    const float *c1_nxt, const float *c32_nxt, const float *scale_cur,
+    const float *w_cap_arr, float *y_cont_out,
+    int64_t n_rows, int grid, float w_max, void *stream) {
+    if (n_rows <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (grid < 2 || grid > kCostateMaxGrid) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int threads = (grid <= 128) ? 128 : 256;
+    const int64_t blocks = n_rows < 65535 ? n_rows : 65535;
+    const float inv_step = static_cast<float>(static_cast<double>(grid - 1) / (2.0 * static_cast<double>(w_max)));
+    res_costate_head_bellman_round_kernel<<<static_cast<unsigned int>(blocks), threads, 0,
+                                            static_cast<cudaStream_t>(stream)>>>(
+        tgt_out, idx_flat, r_nxt, kap_nxt, bor_nxt, scale_nxt, drift, next_ok,
+        c1_nxt, c32_nxt, scale_cur, w_cap_arr, y_cont_out, n_rows, grid, w_max, inv_step);
+    return static_cast<int>(cudaGetLastError());
+}
+
+namespace {
+
+__global__ void os_costate_targets_kernel(
+    const float *__restrict__ bar_psi_cont, const float *__restrict__ ret_res,
+    const float *__restrict__ kap, const float *__restrict__ bor,
+    const float *__restrict__ drift, const float *__restrict__ c1_arr,
+    const float *__restrict__ c32_arr, const uint8_t *__restrict__ elig,
+    float *__restrict__ y_ret_out, float *__restrict__ y_kcont_out,
+    float *__restrict__ d_hold_out, int64_t t_days, int64_t n_stocks,
+    int grid, float w_max, float inv_step, float w_cap, float beta) {
+    __shared__ float s_psi_nxt[kCostateMaxGrid];
+    __shared__ float s_y_ret_nxt[kCostateMaxGrid];
+    __shared__ float s_y_kcont_nxt[kCostateMaxGrid];
+    __shared__ float s_d_nxt[kCostateMaxGrid];
+
+    const int k = threadIdx.x;
+    const int center = grid / 2;
+    const float w = (k == center && (grid & 1) == 1)
+                        ? 0.0f
+                        : static_cast<float>(-static_cast<double>(w_max) +
+                                             static_cast<double>(k) * (2.0 * static_cast<double>(w_max) /
+                                                                       static_cast<double>(grid - 1)));
+    const int64_t stride_day = n_stocks * static_cast<int64_t>(grid);
+
+    for (int64_t j = blockIdx.x; j < n_stocks; j += gridDim.x) {
+        if (k < grid) {
+            s_psi_nxt[k] = 0.0f;
+            s_y_ret_nxt[k] = 0.0f;
+            s_y_kcont_nxt[k] = 0.0f;
+            s_d_nxt[k] = 1.0f;
+        }
+        __syncthreads();
+
+        for (int64_t s = t_days - 1; s >= 0; --s) {
+            const int64_t idx_s = s * n_stocks + j;
+            const int64_t out_base = s * stride_day + j * static_cast<int64_t>(grid);
+            const bool elig_s = (elig[idx_s] != 0);
+
+            float y_ret_cur = 0.0f;
+            float y_kcont_cur = 0.0f;
+            float d_cur = 1.0f;
+
+            if (s == t_days - 1) {
+                // Terminal training day: load its own bar_psi into s_psi_nxt for exact terminal boundary.
+                if (k < grid) {
+                    s_psi_nxt[k] = bar_psi_cont[out_base + k];
+                }
+                __syncthreads();
+                if (elig_s && k < grid) {
+                    const float r_s = ret_res[idx_s];
+                    const float bor_s = bor[idx_s];
+                    const float g_s = drift[idx_s];
+                    const float c1_s = c1_arr[idx_s];
+                    const float c32_15 = 1.5f * c32_arr[idx_s];
+                    const float wg = w * g_s;
+                    auto psi_t = [&](float ww, bool short_at_zero) -> float {
+                        const float is_s = (ww < 0.0f || (ww == 0.0f && short_at_zero)) ? 1.0f : 0.0f;
+                        return smem_interp(s_psi_nxt, grid, w_max, inv_step, ww) + bor_s * is_s;
+                    };
+                    int dir = 0;
+                    float v_prime = 0.0f;
+                    if (wg > w_cap) {
+                        dir = -1;
+                    } else if (wg < -w_cap) {
+                        dir = 1;
+                    } else if (wg > 0.0f) {
+                        const float p0 = psi_t(wg, false);
+                        if (p0 > c1_s) dir = 1;
+                        else if (p0 < -c1_s) dir = -1;
+                        else v_prime = p0;
+                    } else if (wg < 0.0f) {
+                        const float p0 = psi_t(wg, true);
+                        if (p0 > c1_s) dir = 1;
+                        else if (p0 < -c1_s) dir = -1;
+                        else v_prime = smem_interp(s_psi_nxt, grid, w_max, inv_step, wg);
+                    } else {
+                        const float pp = psi_t(0.0f, false);
+                        const float pm = psi_t(0.0f, true);
+                        if (pp > c1_s) dir = 1;
+                        else if (pm < -c1_s) dir = -1;
+                        else v_prime = fminf(fmaxf(smem_interp(s_psi_nxt, grid, w_max, inv_step, 0.0f), -c1_s), c1_s);
+                    }
+                    if (dir != 0) {
+                        const float side = static_cast<float>(dir);
+                        const bool short_zero = (dir < 0);
+                        float lo = fminf(fmaxf(wg, -w_cap), w_cap);
+                        float hi = side * w_cap;
+#pragma unroll 4
+                        for (int it = 0; it < 24; ++it) {
+                            const float mid = 0.5f * (lo + hi);
+                            const float mc = c1_s + sqrtf(fabsf(mid - wg)) * c32_15;
+                            if (psi_t(mid, short_zero) * side >= mc) lo = mid;
+                            else hi = mid;
+                        }
+                        v_prime = (c1_s + sqrtf(fabsf(lo - wg)) * c32_15) * side;
+                    }
+                    y_ret_cur = r_s;
+                    y_kcont_cur = beta * g_s * v_prime;
+                    d_cur = 1.0f;
+                }
+            } else {
+                // s < t_days - 1: s_psi_nxt, s_y_ret_nxt, s_y_kcont_nxt, s_d_nxt hold day s+1!
+                if (elig_s && k < grid) {
+                    const int64_t idx_n = (s + 1) * n_stocks + j;
+                    const bool elig_n = (elig[idx_n] != 0);
+                    const float r_s = ret_res[idx_s];
+                    const float g_s = drift[idx_s];
+                    const float c1_n = c1_arr[idx_n];
+                    const float c32_15 = 1.5f * c32_arr[idx_n];
+                    const float wg = w * g_s;
+
+                    if (!elig_n) {
+                        const float sign_wg = (wg > 0.0f) ? 1.0f : (wg < 0.0f ? -1.0f : 0.0f);
+                        const float v_exit = -(c1_n + sqrtf(fabsf(wg)) * c32_15) * sign_wg;
+                        y_ret_cur = r_s;
+                        y_kcont_cur = beta * g_s * v_exit;
+                        d_cur = 1.0f;
+                    } else {
+                        const float kap_n = kap[idx_n];
+                        const float bor_n = bor[idx_n];
+                        auto psi_n = [&](float ww, bool short_at_zero) -> float {
+                            const float is_s = (ww < 0.0f || (ww == 0.0f && short_at_zero)) ? 1.0f : 0.0f;
+                            return smem_interp(s_psi_nxt, grid, w_max, inv_step, ww) + bor_n * is_s;
+                        };
+                        int dir = 0;
+                        if (wg > w_cap) {
+                            dir = -1;
+                        } else if (wg < -w_cap) {
+                            dir = 1;
+                        } else if (wg > 0.0f) {
+                            const float p0 = psi_n(wg, false);
+                            if (p0 > c1_n) dir = 1;
+                            else if (p0 < -c1_n) dir = -1;
+                        } else if (wg < 0.0f) {
+                            const float p0 = psi_n(wg, true);
+                            if (p0 > c1_n) dir = 1;
+                            else if (p0 < -c1_n) dir = -1;
+                        } else {
+                            const float pp = psi_n(0.0f, false);
+                            const float pm = psi_n(0.0f, true);
+                            if (pp > c1_n) dir = 1;
+                            else if (pm < -c1_n) dir = -1;
+                        }
+
+                        if (dir == 0) {
+                            // HOLD at day s+1: integrate exact realized continuous risk path forward!
+                            // Short-borrow discontinuity is handled separately at w < 0 (never leaked onto w >= 0).
+                            const float imm_cost_n = -kap_n * wg;
+                            const float yr_n = smem_interp(s_y_ret_nxt, grid, w_max, inv_step, wg);
+                            const float yk_n = smem_interp(s_y_kcont_nxt, grid, w_max, inv_step, wg);
+                            const float dn = smem_interp(s_d_nxt, grid, w_max, inv_step, wg);
+                            y_ret_cur = r_s + beta * g_s * yr_n;
+                            y_kcont_cur = beta * g_s * (imm_cost_n + yk_n);
+                            d_cur = 1.0f + beta * dn;
+                        } else {
+                            // TRADE at day s+1: stop at exact Envelope-Theorem trade marginal!
+                            const float side = static_cast<float>(dir);
+                            const bool short_zero = (dir < 0);
+                            float lo = fminf(fmaxf(wg, -w_cap), w_cap);
+                            float hi = side * w_cap;
+#pragma unroll 4
+                            for (int it = 0; it < 24; ++it) {
+                                const float mid = 0.5f * (lo + hi);
+                                const float mc = c1_n + sqrtf(fabsf(mid - wg)) * c32_15;
+                                if (psi_n(mid, short_zero) * side >= mc) lo = mid;
+                                else hi = mid;
+                            }
+                            const float v_trade = (c1_n + sqrtf(fabsf(lo - wg)) * c32_15) * side;
+                            y_ret_cur = r_s;
+                            y_kcont_cur = beta * g_s * v_trade;
+                            d_cur = 1.0f;
+                        }
+                    }
+                }
+            }
+
+            if (k < grid) {
+                y_ret_out[out_base + k] = y_ret_cur;
+                y_kcont_out[out_base + k] = y_kcont_cur;
+                d_hold_out[out_base + k] = d_cur;
+            }
+            __syncthreads();
+            if (k < grid) {
+                s_psi_nxt[k] = bar_psi_cont[out_base + k];
+                s_y_ret_nxt[k] = y_ret_cur;
+                s_y_kcont_nxt[k] = y_kcont_cur;
+                s_d_nxt[k] = d_cur;
+            }
+            __syncthreads();
+        }
+    }
+}
+
+} // namespace
+
+extern "C" int fk_os_costate_targets(
+    const float *bar_psi_cont, const float *ret_res, const float *kap,
+    const float *bor, const float *drift, const float *c1, const float *c32,
+    const uint8_t *elig, float *y_ret_out, float *y_kcont_out, float *d_hold_out,
+    int64_t t_days, int64_t n_stocks, int grid, float w_max, float w_cap,
+    float beta, void *stream) {
+    if (t_days <= 0 || n_stocks <= 0) {
+        return static_cast<int>(cudaSuccess);
+    }
+    if (grid < 3 || (grid & 1) == 0 || grid > kCostateMaxGrid) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int threads = (grid <= 64) ? 64 : ((grid <= 128) ? 128 : 256);
+    const int64_t blocks = n_stocks < 65535 ? n_stocks : 65535;
+    const float inv_step = static_cast<float>(static_cast<double>(grid - 1) / (2.0 * static_cast<double>(w_max)));
+    os_costate_targets_kernel<<<static_cast<unsigned int>(blocks), threads, 0,
+                                static_cast<cudaStream_t>(stream)>>>(
+        bar_psi_cont, ret_res, kap, bor, drift, c1, c32, elig,
+        y_ret_out, y_kcont_out, d_hold_out, t_days, n_stocks, grid, w_max, inv_step, w_cap, beta);
+    return static_cast<int>(cudaGetLastError());
+}

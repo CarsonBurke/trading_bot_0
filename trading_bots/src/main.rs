@@ -116,6 +116,10 @@ enum Commands {
     PureE2e(torch::intraday_5m::pure_e2e::PureE2eArgs),
     /// Run native 5-minute bar NTP + multi-horizon MTP Foundation Model, forecast audit, and calibrated MPC trader.
     NtpMtp(torch::intraday_5m::ntp_mtp::NtpMtpArgs),
+    /// Per-bar forecast audit of frozen L1 checkpoints against VWAP-executable returns.
+    BarForecast(torch::intraday_5m::ntp_mtp::bar_forecast::BarForecastArgs),
+    /// Unified Rollout-Free RL-as-SSL: Optimal-Stopping Costate Policy Iteration + Pure Neural Clamp-Scan Actor.
+    OsCpi(torch::intraday_5m::ntp_mtp::os_cpi::OsCpiArgs),
     /// Benchmark complete long-history TimeXer training steps and GPU occupancy.
     BenchmarkTimexerSegment(torch::timexer_segment::benchmark::BenchmarkArgs),
     /// Attribute host batch assembly cost component by component, on the real corpus, CPU only.
@@ -2032,6 +2036,20 @@ async fn run() {
                 .await
                 .expect("PureE2e panicked")
                 .expect("PureE2e failed");
+        }
+        Some(Commands::BarForecast(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::ntp_mtp::bar_forecast::run_bar_forecast(args))
+                .await
+                .expect("BarForecast panicked")
+                .expect("BarForecast failed");
+        }
+        Some(Commands::OsCpi(args)) => {
+            let args = args.clone();
+            tokio::task::spawn_blocking(move || torch::intraday_5m::ntp_mtp::os_cpi::run_os_cpi(args))
+                .await
+                .expect("OsCpi panicked")
+                .expect("OsCpi failed");
         }
         Some(Commands::NtpMtp(args)) => {
             let args = args.clone();

@@ -36,10 +36,15 @@ using cudaEvent_t = hipEvent_t;
 namespace at { namespace cuda { using c10::cuda::getCurrentCUDAStream; } }
 #else
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAGraph.h>
+#include <c10/cuda/CUDACachingAllocator.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #endif
 
 #include <exception>
+#include <memory>
+#include <unordered_map>
 #include <string>
 #include <vector>
 
@@ -773,5 +778,1386 @@ void fk_timer_free(void *handle) {
     cudaEventDestroy(timer->start);
     cudaEventDestroy(timer->stop);
     delete timer;
+}
+
+// =========================================================================
+// Fused Costate Bellman Target & CUDA-Graph MLP Trainer Bridge
+// =========================================================================
+
+static void check_fp32_cuda(const torch::Tensor &t, const char *name) {
+    TORCH_CHECK(t.defined(), name, " is undefined");
+    TORCH_CHECK(t.is_cuda(), name, " must be on CUDA, found ", t.device());
+    TORCH_CHECK(t.scalar_type() == torch::kFloat32, name, " must be fp32, found ", t.scalar_type());
+    TORCH_CHECK(t.is_contiguous(), name, " must be contiguous");
+}
+
+int fk_costate_bellman_target_tensors(
+    const void *psi1_p, const void *hold1_p, const void *drift_p,
+    const void *next_ok_p, const void *c1_p, const void *c32_p,
+    const void *reward_p, const void *kappa_p, const void *borrow_p,
+    const void *sigma_p, double w_max, double psi_unit, double w_cap,
+    int64_t normalize_psi, void **outputs) {
+    last_error.clear();
+    try {
+        torch::NoGradGuard no_grad;
+        const torch::Tensor psi1 = borrow(psi1_p).contiguous();
+        const torch::Tensor hold1 = borrow(hold1_p).contiguous();
+        const torch::Tensor drift = borrow(drift_p).contiguous();
+        const torch::Tensor next_ok = borrow(next_ok_p).to(torch::kUInt8).contiguous();
+        const torch::Tensor c1 = borrow(c1_p).contiguous();
+        const torch::Tensor c32 = borrow(c32_p).contiguous();
+        const torch::Tensor reward = borrow(reward_p).contiguous();
+        const torch::Tensor kappa = borrow(kappa_p).contiguous();
+        const torch::Tensor borrow_t = borrow(borrow_p).contiguous();
+        const torch::Tensor sigma = borrow(sigma_p).contiguous();
+
+        check_fp32_cuda(psi1, "psi1");
+        check_fp32_cuda(hold1, "hold1");
+        check_fp32_cuda(drift, "drift");
+        check_fp32_cuda(c1, "c1");
+        check_fp32_cuda(c32, "c32");
+        check_fp32_cuda(reward, "reward");
+        check_fp32_cuda(kappa, "kappa");
+        check_fp32_cuda(borrow_t, "borrow");
+        check_fp32_cuda(sigma, "sigma");
+        TORCH_CHECK(next_ok.is_cuda(), "next_ok must be on CUDA");
+        TORCH_CHECK(psi1.dim() == 2 && hold1.sizes() == psi1.sizes(),
+                    "psi1/hold1 shape mismatch");
+        const int64_t batch = psi1.size(0);
+        const int64_t grid = psi1.size(1);
+
+        torch::Tensor y_psi = at::empty({batch, grid}, psi1.options());
+        torch::Tensor y_hold = at::empty({batch, grid}, psi1.options());
+        check_launch(
+            fk_costate_bellman_target(
+                psi1.const_data_ptr<float>(), hold1.const_data_ptr<float>(),
+                drift.const_data_ptr<float>(), next_ok.const_data_ptr<uint8_t>(),
+                c1.const_data_ptr<float>(), c32.const_data_ptr<float>(),
+                reward.const_data_ptr<float>(), kappa.const_data_ptr<float>(),
+                borrow_t.const_data_ptr<float>(), sigma.const_data_ptr<float>(),
+                y_psi.mutable_data_ptr<float>(), y_hold.mutable_data_ptr<float>(),
+                batch, static_cast<int>(grid), static_cast<float>(w_max),
+                static_cast<float>(psi_unit), static_cast<float>(w_cap),
+                static_cast<int>(normalize_psi), current_stream(psi1)),
+            "costate_bellman_target");
+        outputs[0] = static_cast<void *>(new torch::Tensor(y_psi));
+        outputs[1] = static_cast<void *>(new torch::Tensor(y_hold));
+        return 0;
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
+}
+
+} // extern "C"
+
+namespace {
+
+#ifndef USE_ROCM
+// One capture stream per (thread, device) for every CostateTrainer. cuBLAS caches a workspace
+// per (handle, stream), so drawing a new pool stream per trainer would allocate one for each of
+// the pool's streams; and two threads must never capture on the same stream.
+std::unordered_map<c10::DeviceIndex, at::cuda::CUDAStream> &capture_streams() {
+    thread_local std::unordered_map<c10::DeviceIndex, at::cuda::CUDAStream> streams;
+    return streams;
+}
+
+at::cuda::CUDAStream capture_stream(c10::DeviceIndex device) {
+    auto &streams = capture_streams();
+    auto found = streams.find(device);
+    if (found == streams.end()) {
+        found = streams.emplace(device, at::cuda::getStreamFromPool(false, device)).first;
+    }
+    return found->second;
+}
+
+#endif
+
+// One CostateNet training session: the scratch buffers, a persistent batch-index buffer and
+// (on NVIDIA CUDA) one CUDA graph holding a whole round of `steps_per_round` fused SGD steps.
+//
+// The graph is captured once, on the first round, and replayed for every later round. Capturing
+// a fresh graph per round gave every round its own private mempool, and those pools were never
+// reused: device memory grew by ~47 MiB a round until the 300-round head ran out (jobs 43413
+// and 43414). The graph bakes in raw data pointers, so every tensor it reads is held here and
+// must keep its storage for the trainer's lifetime; the caller refills `y_psi_norm`/`y_hold`
+// in place between rounds and hands over each round's indices through `idx_buf`.
+struct CostateTrainer {
+    torch::Tensor x_norm, y_psi_norm, y_hold, idx_buf;
+    torch::Tensor w0, b0, w1, b1, w2, b2;
+    torch::Tensor m0, v0, m1, v1, m2, v2, m3, v3, m4, v4, m5, v5;
+    torch::Tensor x_b, y_psi_b, y_hold_b, h0_pre, h0, h1_pre, h1, out, d_out, d_h1, d_h1_pre,
+        d_h0, d_h0_pre, g_w0, g_b0, g_w1, g_b1, g_w2, g_b2, d_loss, d_step_local, d_adam_step;
+    torch::Tensor w0_t, w1_t, w2_t, d_out_t, d_h1_pre_t, d_h0_pre_t;
+    int64_t steps_per_round = 0, batch = 0, n_feat = 0, hidden = 0, grid = 0, out_dim = 0;
+    float lr = 0, beta1 = 0, beta2 = 0, eps = 0, wd = 0;
+#ifndef USE_ROCM
+    c10::optional<at::cuda::CUDAStream> cap_stream;
+    std::unique_ptr<at::cuda::CUDAGraph> graph;
+    cudaEvent_t ev_ready = nullptr;
+    cudaEvent_t ev_done = nullptr;
+#endif
+
+    ~CostateTrainer() {
+#ifndef USE_ROCM
+        // The graph must go before the tensors whose storage it points at.
+        graph.reset();
+        if (ev_ready != nullptr) {
+            cudaEventDestroy(ev_ready);
+        }
+        if (ev_done != nullptr) {
+            cudaEventDestroy(ev_done);
+        }
+#endif
+    }
+
+    void emit_step(void *stream) {
+        auto &x_norm = this->x_norm;
+        auto &y_psi_norm = this->y_psi_norm;
+        auto &y_hold = this->y_hold;
+        auto &idx_all = this->idx_buf;
+        const auto batch = this->batch;
+        const auto n_feat = this->n_feat;
+        const auto hidden = this->hidden;
+        const auto grid = this->grid;
+        const auto out_dim = this->out_dim;
+            check_launch(
+                fk_gather_costate_batch(
+                    x_norm.const_data_ptr<float>(), y_psi_norm.const_data_ptr<float>(),
+                    y_hold.const_data_ptr<float>(), idx_all.const_data_ptr<int64_t>(),
+                    d_step_local.const_data_ptr<int32_t>(),
+                    x_b.mutable_data_ptr<float>(), y_psi_b.mutable_data_ptr<float>(),
+                    y_hold_b.mutable_data_ptr<float>(), d_loss.mutable_data_ptr<float>(),
+                    batch, n_feat, grid, stream),
+                "gather_costate_batch");
+
+            at::addmm_out(h0_pre, b0, x_b, w0_t);
+            check_launch(
+                fk_gelu_fwd_fp32(h0_pre.const_data_ptr<float>(),
+                                 h0.mutable_data_ptr<float>(), h0.numel(), stream),
+                "gelu_fwd_0");
+
+            at::addmm_out(h1_pre, b1, h0, w1_t);
+            check_launch(
+                fk_gelu_fwd_fp32(h1_pre.const_data_ptr<float>(),
+                                 h1.mutable_data_ptr<float>(), h1.numel(), stream),
+                "gelu_fwd_1");
+
+            at::addmm_out(out, b2, h1, w2_t);
+
+            check_launch(
+                fk_costate_head_loss_bwd(
+                    out.const_data_ptr<float>(), y_psi_b.const_data_ptr<float>(),
+                    y_hold_b.const_data_ptr<float>(), d_out.mutable_data_ptr<float>(),
+                    d_loss.mutable_data_ptr<float>(), batch, static_cast<int>(grid),
+                    stream),
+                "costate_head_loss_bwd");
+
+            at::mm_out(g_w2, d_out_t, h1);
+            check_launch(
+                fk_bias_colsum_fp32(d_out.const_data_ptr<float>(),
+                                    g_b2.mutable_data_ptr<float>(), batch, out_dim, stream),
+                "bias_colsum_2");
+            at::mm_out(d_h1, d_out, w2);
+            check_launch(
+                fk_gelu_bwd_fp32(h1_pre.const_data_ptr<float>(),
+                                 d_h1.const_data_ptr<float>(),
+                                 d_h1_pre.mutable_data_ptr<float>(), h1.numel(), stream),
+                "gelu_bwd_1");
+
+            at::mm_out(g_w1, d_h1_pre_t, h0);
+            check_launch(
+                fk_bias_colsum_fp32(d_h1_pre.const_data_ptr<float>(),
+                                    g_b1.mutable_data_ptr<float>(), batch, hidden, stream),
+                "bias_colsum_1");
+            at::mm_out(d_h0, d_h1_pre, w1);
+            check_launch(
+                fk_gelu_bwd_fp32(h0_pre.const_data_ptr<float>(),
+                                 d_h0.const_data_ptr<float>(),
+                                 d_h0_pre.mutable_data_ptr<float>(), h0.numel(), stream),
+                "gelu_bwd_0");
+
+            at::mm_out(g_w0, d_h0_pre_t, x_b);
+            check_launch(
+                fk_bias_colsum_fp32(d_h0_pre.const_data_ptr<float>(),
+                                    g_b0.mutable_data_ptr<float>(), batch, hidden, stream),
+                "bias_colsum_0");
+
+            check_launch(
+                fk_adamw_multi6_fp32(
+                    w0.mutable_data_ptr<float>(), g_w0.const_data_ptr<float>(),
+                    m0.mutable_data_ptr<float>(), v0.mutable_data_ptr<float>(), w0.numel(),
+                    b0.mutable_data_ptr<float>(), g_b0.const_data_ptr<float>(),
+                    m1.mutable_data_ptr<float>(), v1.mutable_data_ptr<float>(), b0.numel(),
+                    w1.mutable_data_ptr<float>(), g_w1.const_data_ptr<float>(),
+                    m2.mutable_data_ptr<float>(), v2.mutable_data_ptr<float>(), w1.numel(),
+                    b1.mutable_data_ptr<float>(), g_b1.const_data_ptr<float>(),
+                    m3.mutable_data_ptr<float>(), v3.mutable_data_ptr<float>(), b1.numel(),
+                    w2.mutable_data_ptr<float>(), g_w2.const_data_ptr<float>(),
+                    m4.mutable_data_ptr<float>(), v4.mutable_data_ptr<float>(), w2.numel(),
+                    b2.mutable_data_ptr<float>(), g_b2.const_data_ptr<float>(),
+                    m5.mutable_data_ptr<float>(), v5.mutable_data_ptr<float>(), b2.numel(),
+                    d_adam_step.const_data_ptr<int32_t>(),
+                    static_cast<float>(lr), static_cast<float>(beta1),
+                    static_cast<float>(beta2), static_cast<float>(eps),
+                    static_cast<float>(wd), stream),
+                "adamw_multi6");
+
+            check_launch(
+                fk_inc_counters(d_step_local.mutable_data_ptr<int32_t>(),
+                                d_adam_step.mutable_data_ptr<int32_t>(), stream),
+                "inc_counters");
+    }
+
+    void round(const torch::Tensor &idx, int64_t adam_step_start) {
+        TORCH_CHECK(idx.sizes() == idx_buf.sizes() && idx.scalar_type() == torch::kInt64 &&
+                        idx.device() == idx_buf.device(),
+                    "idx must be [steps_per_round, batch] int64 on the trainer's device");
+        idx_buf.copy_(idx);
+        d_step_local.zero_();
+        d_adam_step.fill_(static_cast<int32_t>(adam_step_start));
+#ifndef USE_ROCM
+        const auto dev_idx = x_norm.device().index();
+        // Events belong to the current device, so it must be the trainer's.
+        c10::cuda::CUDAGuard device_guard(dev_idx);
+        auto caller_stream = at::cuda::getCurrentCUDAStream(dev_idx);
+        if (!cap_stream) {
+            cap_stream = capture_stream(dev_idx);
+            check_launch(static_cast<int>(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming)),
+                         "event_create_ready");
+            check_launch(static_cast<int>(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming)),
+                         "event_create_done");
+        }
+        check_launch(static_cast<int>(cudaEventRecord(ev_ready, caller_stream.stream())),
+                     "event_record_ready");
+        check_launch(static_cast<int>(cudaStreamWaitEvent(cap_stream->stream(), ev_ready, 0)),
+                     "stream_wait_ready");
+        {
+            c10::cuda::CUDAStreamGuard guard(*cap_stream);
+            void *s_ptr = static_cast<void *>(cap_stream->stream());
+            if (!graph) {
+                // Warm up cuBLAS handles/workspaces on zeroed scratch (no weight mutation), so
+                // capture allocates nothing.
+                x_b.zero_();
+                h0.zero_();
+                h1.zero_();
+                d_out.zero_();
+                d_h1_pre.zero_();
+                d_h0_pre.zero_();
+                at::addmm_out(h0_pre, b0, x_b, w0_t);
+                at::addmm_out(h1_pre, b1, h0, w1_t);
+                at::addmm_out(out, b2, h1, w2_t);
+                at::mm_out(g_w2, d_out_t, h1);
+                at::mm_out(d_h1, d_out, w2);
+                at::mm_out(g_w1, d_h1_pre_t, h0);
+                at::mm_out(d_h0, d_h1_pre, w1);
+                at::mm_out(g_w0, d_h0_pre_t, x_b);
+                auto captured = std::make_unique<at::cuda::CUDAGraph>();
+                // Thread-local mode: CUDA work on other threads cannot invalidate this capture.
+                captured->capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
+                try {
+                    for (int64_t step = 0; step < steps_per_round; ++step) {
+                        emit_step(s_ptr);
+                    }
+                    captured->capture_end();
+                } catch (...) {
+                    // A failed capture leaves the stream capturing. End it, drop the partial
+                    // graph, and retire the stream so no later trainer captures into it.
+                    cudaGraph_t partial = nullptr;
+                    if (cudaStreamEndCapture(cap_stream->stream(), &partial) == cudaSuccess &&
+                        partial != nullptr) {
+                        cudaGraphDestroy(partial);
+                    }
+                    (void)cudaGetLastError();
+                    // Leaked on purpose: CUDAGraph's destructor assumes a completed capture.
+                    (void)captured.release();
+                    capture_streams().erase(dev_idx);
+                    cap_stream.reset();
+                    throw;
+                }
+                graph = std::move(captured);
+            }
+            graph->replay();
+            check_launch(static_cast<int>(cudaEventRecord(ev_done, cap_stream->stream())),
+                         "event_record_done");
+        }
+        check_launch(static_cast<int>(cudaStreamWaitEvent(caller_stream.stream(), ev_done, 0)),
+                     "caller_wait_done");
+#else
+        void *s_ptr = current_stream(x_norm);
+        for (int64_t step = 0; step < steps_per_round; ++step) {
+            emit_step(s_ptr);
+        }
+#endif
+    }
+};
+
+// Persistent in-graph Bellman + MLP trainer: computes exact target-network Bellman targets ONLY
+// for the `R = steps_per_round * batch` sampled rows of each round (11-19x fewer rows than the
+// full panel, constant in T), fused into the SAME persistent CUDA graph as the `steps_per_round`
+// AdamW updates. Because the target forward runs before any step updates `w0..b2`, it reads
+// `w0..b2` directly with zero `vs_tgt` copy, zero eager launches, and optional loss sync.
+struct CostateBellmanTrainer {
+    static constexpr int64_t kTgtChunkMax = 65536;
+    torch::Tensor x_cur_norm, x_nxt_norm;
+    torch::Tensor sigma_next, shadow_long, shadow_short, drift, next_ok, c1, c32, reward, kappa,
+        borrow, sigma_cur, w_cap;
+    torch::Tensor w0, b0, w1, b1, w2, b2;
+    torch::Tensor m0, v0, m1, v1, m2, v2, m3, v3, m4, v4, m5, v5;
+    torch::Tensor idx_buf;
+    // Target-pass scratch (bounded by `tgt_chunk = min(R, 65536)` rows).
+    torch::Tensor tgt_x, tgt_h0, tgt_h1, tgt_out;
+    // Round targets `[R, grid]` (25 * 2048 * 121 * 4 = 24.8 MiB each, vs 472 MiB full-panel).
+    torch::Tensor y_psi_round, y_hold_round;
+    // Per-step training scratch `[batch, ...]`.
+    torch::Tensor x_b, h0_pre, h0, h1_pre, h1, out, d_out, d_h1, d_h1_pre, d_h0, d_h0_pre;
+    torch::Tensor g_w0, g_b0, g_w1, g_b1, g_w2, g_b2, d_loss, d_adam_step;
+    torch::Tensor w0_t, w1_t, w2_t, d_out_t, d_h1_pre_t, d_h0_pre_t;
+    int64_t steps_per_round = 0, batch = 0, round_rows = 0, tgt_chunk = 0;
+    int64_t n_feat = 0, hidden = 0, grid = 0, out_dim = 0;
+    float w_max = 0, psi_unit = 0;
+    float lr = 0, beta1 = 0, beta2 = 0, eps = 0, wd = 0;
+#ifndef USE_ROCM
+    c10::optional<at::cuda::CUDAStream> cap_stream;
+    std::unique_ptr<at::cuda::CUDAGraph> graph;
+    cudaEvent_t ev_ready = nullptr;
+    cudaEvent_t ev_done = nullptr;
+#endif
+
+    ~CostateBellmanTrainer() {
+#ifndef USE_ROCM
+        if (cap_stream) {
+            cudaStreamSynchronize(cap_stream->stream());
+        }
+        graph.reset();
+        if (ev_ready != nullptr) {
+            cudaEventDestroy(ev_ready);
+        }
+        if (ev_done != nullptr) {
+            cudaEventDestroy(ev_done);
+        }
+#endif
+    }
+
+    void emit_targets(void *stream) {
+        const int64_t *idx_base = idx_buf.const_data_ptr<int64_t>();
+        float *yp_base = y_psi_round.mutable_data_ptr<float>();
+        float *yh_base = y_hold_round.mutable_data_ptr<float>();
+        for (int64_t off = 0; off < round_rows; off += tgt_chunk) {
+            const int64_t take = std::min(tgt_chunk, round_rows - off);
+            torch::Tensor tx = (take == tgt_chunk) ? tgt_x : tgt_x.narrow(0, 0, take);
+            torch::Tensor th0 = (take == tgt_chunk) ? tgt_h0 : tgt_h0.narrow(0, 0, take);
+            torch::Tensor th1 = (take == tgt_chunk) ? tgt_h1 : tgt_h1.narrow(0, 0, take);
+            torch::Tensor tout = (take == tgt_chunk) ? tgt_out : tgt_out.narrow(0, 0, take);
+
+            check_launch(
+                fk_gather_rows_fp32(x_nxt_norm.const_data_ptr<float>(), idx_base + off,
+                                    tx.mutable_data_ptr<float>(), nullptr, take, n_feat, stream),
+                "bellman_gather_xn");
+            at::addmm_out(th0, b0, tx, w0_t);
+            check_launch(
+                fk_gelu_fwd_fp32(th0.const_data_ptr<float>(), th0.mutable_data_ptr<float>(),
+                                 take * hidden, stream),
+                "bellman_tgt_gelu0");
+            at::addmm_out(th1, b1, th0, w1_t);
+            check_launch(
+                fk_gelu_fwd_fp32(th1.const_data_ptr<float>(), th1.mutable_data_ptr<float>(),
+                                 take * hidden, stream),
+                "bellman_tgt_gelu1");
+            at::addmm_out(tout, b2, th1, w2_t);
+            check_launch(
+                fk_costate_head_bellman_round(
+                    tout.const_data_ptr<float>(), idx_base + off,
+                    sigma_next.const_data_ptr<float>(), shadow_long.const_data_ptr<float>(),
+                    shadow_short.const_data_ptr<float>(), drift.const_data_ptr<float>(),
+                    next_ok.const_data_ptr<uint8_t>(), c1.const_data_ptr<float>(),
+                    c32.const_data_ptr<float>(), reward.const_data_ptr<float>(),
+                    kappa.const_data_ptr<float>(), borrow.const_data_ptr<float>(),
+                    sigma_cur.const_data_ptr<float>(), w_cap.const_data_ptr<float>(),
+                    yp_base + off * grid, yh_base + off * grid, take, static_cast<int>(grid),
+                    w_max, psi_unit, stream),
+                "costate_head_bellman_round");
+        }
+    }
+
+    void emit_step(int64_t step, bool record_loss, void *stream) {
+        const int64_t *idx_step = idx_buf.const_data_ptr<int64_t>() + step * batch;
+        const float *yp_step = y_psi_round.const_data_ptr<float>() + step * batch * grid;
+        const float *yh_step = y_hold_round.const_data_ptr<float>() + step * batch * grid;
+        float *loss_ptr = record_loss ? d_loss.mutable_data_ptr<float>() : nullptr;
+
+        check_launch(
+            fk_gather_rows_fp32(x_cur_norm.const_data_ptr<float>(), idx_step,
+                                x_b.mutable_data_ptr<float>(), loss_ptr, batch, n_feat, stream),
+            "bellman_gather_xc");
+        at::addmm_out(h0_pre, b0, x_b, w0_t);
+        check_launch(
+            fk_gelu_fwd_fp32(h0_pre.const_data_ptr<float>(), h0.mutable_data_ptr<float>(),
+                             h0.numel(), stream),
+            "gelu_fwd_0");
+        at::addmm_out(h1_pre, b1, h0, w1_t);
+        check_launch(
+            fk_gelu_fwd_fp32(h1_pre.const_data_ptr<float>(), h1.mutable_data_ptr<float>(),
+                             h1.numel(), stream),
+            "gelu_fwd_1");
+        at::addmm_out(out, b2, h1, w2_t);
+        check_launch(
+            fk_costate_head_loss_bwd(out.const_data_ptr<float>(), yp_step, yh_step,
+                                     d_out.mutable_data_ptr<float>(), loss_ptr, batch,
+                                     static_cast<int>(grid), stream),
+            "costate_head_loss_bwd");
+
+        at::mm_out(g_w2, d_out_t, h1);
+        check_launch(
+            fk_bias_colsum_fp32(d_out.const_data_ptr<float>(), g_b2.mutable_data_ptr<float>(),
+                                batch, out_dim, stream),
+            "bias_colsum_2");
+        at::mm_out(d_h1, d_out, w2);
+        check_launch(
+            fk_gelu_bwd_fp32(h1_pre.const_data_ptr<float>(), d_h1.const_data_ptr<float>(),
+                             d_h1_pre.mutable_data_ptr<float>(), h1.numel(), stream),
+            "gelu_bwd_1");
+
+        at::mm_out(g_w1, d_h1_pre_t, h0);
+        check_launch(
+            fk_bias_colsum_fp32(d_h1_pre.const_data_ptr<float>(), g_b1.mutable_data_ptr<float>(),
+                                batch, hidden, stream),
+            "bias_colsum_1");
+        at::mm_out(d_h0, d_h1_pre, w1);
+        check_launch(
+            fk_gelu_bwd_fp32(h0_pre.const_data_ptr<float>(), d_h0.const_data_ptr<float>(),
+                             d_h0_pre.mutable_data_ptr<float>(), h0.numel(), stream),
+            "gelu_bwd_0");
+
+        at::mm_out(g_w0, d_h0_pre_t, x_b);
+        check_launch(
+            fk_bias_colsum_fp32(d_h0_pre.const_data_ptr<float>(), g_b0.mutable_data_ptr<float>(),
+                                batch, hidden, stream),
+            "bias_colsum_0");
+
+        check_launch(
+            fk_adamw_multi6_fp32(
+                w0.mutable_data_ptr<float>(), g_w0.const_data_ptr<float>(),
+                m0.mutable_data_ptr<float>(), v0.mutable_data_ptr<float>(), w0.numel(),
+                b0.mutable_data_ptr<float>(), g_b0.const_data_ptr<float>(),
+                m1.mutable_data_ptr<float>(), v1.mutable_data_ptr<float>(), b0.numel(),
+                w1.mutable_data_ptr<float>(), g_w1.const_data_ptr<float>(),
+                m2.mutable_data_ptr<float>(), v2.mutable_data_ptr<float>(), w1.numel(),
+                b1.mutable_data_ptr<float>(), g_b1.const_data_ptr<float>(),
+                m3.mutable_data_ptr<float>(), v3.mutable_data_ptr<float>(), b1.numel(),
+                w2.mutable_data_ptr<float>(), g_w2.const_data_ptr<float>(),
+                m4.mutable_data_ptr<float>(), v4.mutable_data_ptr<float>(), w2.numel(),
+                b2.mutable_data_ptr<float>(), g_b2.const_data_ptr<float>(),
+                m5.mutable_data_ptr<float>(), v5.mutable_data_ptr<float>(), b2.numel(),
+                d_adam_step.const_data_ptr<int32_t>(), lr, beta1, beta2, eps, wd, stream),
+            "adamw_multi6");
+        check_launch(fk_inc_counters(nullptr, d_adam_step.mutable_data_ptr<int32_t>(), stream),
+                     "inc_counters");
+    }
+
+    void round(const torch::Tensor &idx, int64_t adam_step_start) {
+        TORCH_CHECK(idx.sizes() == idx_buf.sizes() && idx.scalar_type() == torch::kInt64 &&
+                        idx.device() == idx_buf.device(),
+                    "idx must be [steps_per_round, batch] int64 on the trainer's device");
+        idx_buf.copy_(idx);
+        d_adam_step.fill_(static_cast<int32_t>(adam_step_start));
+#ifndef USE_ROCM
+        const auto dev_idx = x_cur_norm.device().index();
+        // Events belong to the current device, so it must be the trainer's.
+        c10::cuda::CUDAGuard device_guard(dev_idx);
+        auto caller_stream = at::cuda::getCurrentCUDAStream(dev_idx);
+        if (!cap_stream) {
+            cap_stream = capture_stream(dev_idx);
+            check_launch(static_cast<int>(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming)),
+                         "event_create_ready");
+            check_launch(static_cast<int>(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming)),
+                         "event_create_done");
+        }
+        check_launch(static_cast<int>(cudaEventRecord(ev_ready, caller_stream.stream())),
+                     "event_record_ready");
+        check_launch(static_cast<int>(cudaStreamWaitEvent(cap_stream->stream(), ev_ready, 0)),
+                     "stream_wait_ready");
+        {
+            c10::cuda::CUDAStreamGuard guard(*cap_stream);
+            void *s_ptr = static_cast<void *>(cap_stream->stream());
+            if (!graph) {
+                // Warm up cuBLAS workspaces for both target-pass and step-pass shapes before capture.
+                tgt_x.zero_();
+                tgt_h0.zero_();
+                tgt_h1.zero_();
+                x_b.zero_();
+                h0.zero_();
+                h1.zero_();
+                d_out.zero_();
+                d_h1_pre.zero_();
+                d_h0_pre.zero_();
+                for (int64_t off = 0; off < round_rows; off += tgt_chunk) {
+                    const int64_t take = std::min(tgt_chunk, round_rows - off);
+                    torch::Tensor tx = (take == tgt_chunk) ? tgt_x : tgt_x.narrow(0, 0, take);
+                    torch::Tensor th0 = (take == tgt_chunk) ? tgt_h0 : tgt_h0.narrow(0, 0, take);
+                    torch::Tensor th1 = (take == tgt_chunk) ? tgt_h1 : tgt_h1.narrow(0, 0, take);
+                    torch::Tensor tout = (take == tgt_chunk) ? tgt_out : tgt_out.narrow(0, 0, take);
+                    at::addmm_out(th0, b0, tx, w0_t);
+                    at::addmm_out(th1, b1, th0, w1_t);
+                    at::addmm_out(tout, b2, th1, w2_t);
+                }
+                at::addmm_out(h0_pre, b0, x_b, w0_t);
+                at::addmm_out(h1_pre, b1, h0, w1_t);
+                at::addmm_out(out, b2, h1, w2_t);
+                at::mm_out(g_w2, d_out_t, h1);
+                at::mm_out(d_h1, d_out, w2);
+                at::mm_out(g_w1, d_h1_pre_t, h0);
+                at::mm_out(d_h0, d_h1_pre, w1);
+                at::mm_out(g_w0, d_h0_pre_t, x_b);
+
+                auto captured = std::make_unique<at::cuda::CUDAGraph>();
+                // Thread-local mode: CUDA work on other threads cannot invalidate this capture.
+                captured->capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
+                try {
+                    emit_targets(s_ptr);
+                    for (int64_t step = 0; step < steps_per_round; ++step) {
+                        emit_step(step, step + 1 == steps_per_round, s_ptr);
+                    }
+                    captured->capture_end();
+                } catch (...) {
+                    cudaGraph_t partial = nullptr;
+                    if (cudaStreamEndCapture(cap_stream->stream(), &partial) == cudaSuccess &&
+                        partial != nullptr) {
+                        cudaGraphDestroy(partial);
+                    }
+                    (void)cudaGetLastError();
+                    // Leaked on purpose: CUDAGraph's destructor assumes a completed capture.
+                    (void)captured.release();
+                    capture_streams().erase(dev_idx);
+                    cap_stream.reset();
+                    throw;
+                }
+                graph = std::move(captured);
+            }
+            graph->replay();
+            check_launch(static_cast<int>(cudaEventRecord(ev_done, cap_stream->stream())),
+                         "event_record_done");
+        }
+        check_launch(static_cast<int>(cudaStreamWaitEvent(caller_stream.stream(), ev_done, 0)),
+                     "caller_wait_done");
+#else
+        void *s_ptr = current_stream(x_cur_norm);
+        emit_targets(s_ptr);
+        for (int64_t step = 0; step < steps_per_round; ++step) {
+            emit_step(step, step + 1 == steps_per_round, s_ptr);
+        }
+#endif
+    }
+};
+
+// Persistent in-graph Residual Continuation Costate Bellman + MLP trainer:
+// predicts ONLY the smooth bounded continuation C_tilde(x, w) (out_dim = grid, NO D head),
+// reconstructing tomorrow's exact analytical `r_nxt - kap_nxt * w + bor_nxt * 1[w<0]` inside
+// the Bellman kernel with exact sharp borrow kink and exact O(1) cost-scale normalization.
+struct ResCostateBellmanTrainer {
+    static constexpr int64_t kTgtChunkMax = 65536;
+    torch::Tensor x_cur_norm, x_nxt_norm;
+    torch::Tensor r_nxt, kap_nxt, bor_nxt, scale_nxt, drift, next_ok, c1_nxt, c32_nxt,
+        scale_cur, w_cap;
+    torch::Tensor w0, b0, w1, b1, w2, b2;
+    torch::Tensor m0, v0, m1, v1, m2, v2, m3, v3, m4, v4, m5, v5;
+    torch::Tensor idx_buf;
+    torch::Tensor tgt_x, tgt_h0, tgt_h1, tgt_out;
+    torch::Tensor y_cont_round;
+    torch::Tensor x_b, h0_pre, h0, h1_pre, h1, out, d_out, d_h1, d_h1_pre, d_h0, d_h0_pre;
+    torch::Tensor g_w0, g_b0, g_w1, g_b1, g_w2, g_b2, d_loss, d_adam_step;
+    torch::Tensor w0_t, w1_t, w2_t, d_out_t, d_h1_pre_t, d_h0_pre_t;
+    int64_t steps_per_round = 0, batch = 0, round_rows = 0, tgt_chunk = 0;
+    int64_t n_feat = 0, hidden = 0, grid = 0;
+    float w_max = 0;
+    float lr = 0, beta1 = 0, beta2 = 0, eps = 0, wd = 0;
+#ifndef USE_ROCM
+    c10::optional<at::cuda::CUDAStream> cap_stream;
+    std::unique_ptr<at::cuda::CUDAGraph> graph;
+    cudaEvent_t ev_ready = nullptr;
+    cudaEvent_t ev_done = nullptr;
+#endif
+
+    ~ResCostateBellmanTrainer() {
+#ifndef USE_ROCM
+        if (cap_stream) {
+            cudaStreamSynchronize(cap_stream->stream());
+        }
+        graph.reset();
+        if (ev_ready != nullptr) {
+            cudaEventDestroy(ev_ready);
+        }
+        if (ev_done != nullptr) {
+            cudaEventDestroy(ev_done);
+        }
+#endif
+    }
+
+    void emit_targets(void *stream) {
+        const int64_t *idx_base = idx_buf.const_data_ptr<int64_t>();
+        float *yc_base = y_cont_round.mutable_data_ptr<float>();
+        for (int64_t off = 0; off < round_rows; off += tgt_chunk) {
+            const int64_t take = std::min(tgt_chunk, round_rows - off);
+            torch::Tensor tx = (take == tgt_chunk) ? tgt_x : tgt_x.narrow(0, 0, take);
+            torch::Tensor th0 = (take == tgt_chunk) ? tgt_h0 : tgt_h0.narrow(0, 0, take);
+            torch::Tensor th1 = (take == tgt_chunk) ? tgt_h1 : tgt_h1.narrow(0, 0, take);
+            torch::Tensor tout = (take == tgt_chunk) ? tgt_out : tgt_out.narrow(0, 0, take);
+
+            check_launch(
+                fk_gather_rows_fp32(x_nxt_norm.const_data_ptr<float>(), idx_base + off,
+                                    tx.mutable_data_ptr<float>(), nullptr, take, n_feat, stream),
+                "res_bellman_gather_xn");
+            at::addmm_out(th0, b0, tx, w0_t);
+            check_launch(
+                fk_gelu_fwd_fp32(th0.const_data_ptr<float>(), th0.mutable_data_ptr<float>(),
+                                 take * hidden, stream),
+                "res_bellman_tgt_gelu0");
+            at::addmm_out(th1, b1, th0, w1_t);
+            check_launch(
+                fk_gelu_fwd_fp32(th1.const_data_ptr<float>(), th1.mutable_data_ptr<float>(),
+                                 take * hidden, stream),
+                "res_bellman_tgt_gelu1");
+            at::addmm_out(tout, b2, th1, w2_t);
+            check_launch(
+                fk_res_costate_head_bellman_round(
+                    tout.const_data_ptr<float>(), idx_base + off,
+                    r_nxt.const_data_ptr<float>(), kap_nxt.const_data_ptr<float>(),
+                    bor_nxt.const_data_ptr<float>(), scale_nxt.const_data_ptr<float>(),
+                    drift.const_data_ptr<float>(), next_ok.const_data_ptr<uint8_t>(),
+                    c1_nxt.const_data_ptr<float>(), c32_nxt.const_data_ptr<float>(),
+                    scale_cur.const_data_ptr<float>(), w_cap.const_data_ptr<float>(),
+                    yc_base + off * grid, take, static_cast<int>(grid), w_max, stream),
+                "res_costate_head_bellman_round");
+        }
+    }
+
+    void emit_step(int64_t step, bool record_loss, void *stream) {
+        const int64_t *idx_step = idx_buf.const_data_ptr<int64_t>() + step * batch;
+        const float *yc_step = y_cont_round.const_data_ptr<float>() + step * batch * grid;
+        float *loss_ptr = record_loss ? d_loss.mutable_data_ptr<float>() : nullptr;
+
+        check_launch(
+            fk_gather_rows_fp32(x_cur_norm.const_data_ptr<float>(), idx_step,
+                                x_b.mutable_data_ptr<float>(), loss_ptr, batch, n_feat, stream),
+            "res_bellman_gather_xc");
+        at::addmm_out(h0_pre, b0, x_b, w0_t);
+        check_launch(
+            fk_gelu_fwd_fp32(h0_pre.const_data_ptr<float>(), h0.mutable_data_ptr<float>(),
+                             h0.numel(), stream),
+            "res_gelu_fwd_0");
+        at::addmm_out(h1_pre, b1, h0, w1_t);
+        check_launch(
+            fk_gelu_fwd_fp32(h1_pre.const_data_ptr<float>(), h1.mutable_data_ptr<float>(),
+                             h1.numel(), stream),
+            "res_gelu_fwd_1");
+        at::addmm_out(out, b2, h1, w2_t);
+        check_launch(
+            fk_res_costate_head_loss_bwd(out.const_data_ptr<float>(), yc_step,
+                                         d_out.mutable_data_ptr<float>(), loss_ptr, batch,
+                                         static_cast<int>(grid), stream),
+            "res_costate_head_loss_bwd");
+
+        at::mm_out(g_w2, d_out_t, h1);
+        check_launch(
+            fk_bias_colsum_fp32(d_out.const_data_ptr<float>(), g_b2.mutable_data_ptr<float>(),
+                                batch, grid, stream),
+            "res_bias_colsum_2");
+        at::mm_out(d_h1, d_out, w2);
+        check_launch(
+            fk_gelu_bwd_fp32(h1_pre.const_data_ptr<float>(), d_h1.const_data_ptr<float>(),
+                             d_h1_pre.mutable_data_ptr<float>(), h1.numel(), stream),
+            "res_gelu_bwd_1");
+
+        at::mm_out(g_w1, d_h1_pre_t, h0);
+        check_launch(
+            fk_bias_colsum_fp32(d_h1_pre.const_data_ptr<float>(), g_b1.mutable_data_ptr<float>(),
+                                batch, hidden, stream),
+            "res_bias_colsum_1");
+        at::mm_out(d_h0, d_h1_pre, w1);
+        check_launch(
+            fk_gelu_bwd_fp32(h0_pre.const_data_ptr<float>(), d_h0.const_data_ptr<float>(),
+                             d_h0_pre.mutable_data_ptr<float>(), h0.numel(), stream),
+            "res_gelu_bwd_0");
+
+        at::mm_out(g_w0, d_h0_pre_t, x_b);
+        check_launch(
+            fk_bias_colsum_fp32(d_h0_pre.const_data_ptr<float>(), g_b0.mutable_data_ptr<float>(),
+                                batch, hidden, stream),
+            "res_bias_colsum_0");
+
+        check_launch(
+            fk_adamw_multi6_fp32(
+                w0.mutable_data_ptr<float>(), g_w0.const_data_ptr<float>(),
+                m0.mutable_data_ptr<float>(), v0.mutable_data_ptr<float>(), w0.numel(),
+                b0.mutable_data_ptr<float>(), g_b0.const_data_ptr<float>(),
+                m1.mutable_data_ptr<float>(), v1.mutable_data_ptr<float>(), b0.numel(),
+                w1.mutable_data_ptr<float>(), g_w1.const_data_ptr<float>(),
+                m2.mutable_data_ptr<float>(), v2.mutable_data_ptr<float>(), w1.numel(),
+                b1.mutable_data_ptr<float>(), g_b1.const_data_ptr<float>(),
+                m3.mutable_data_ptr<float>(), v3.mutable_data_ptr<float>(), b1.numel(),
+                w2.mutable_data_ptr<float>(), g_w2.const_data_ptr<float>(),
+                m4.mutable_data_ptr<float>(), v4.mutable_data_ptr<float>(), w2.numel(),
+                b2.mutable_data_ptr<float>(), g_b2.const_data_ptr<float>(),
+                m5.mutable_data_ptr<float>(), v5.mutable_data_ptr<float>(), b2.numel(),
+                d_adam_step.const_data_ptr<int32_t>(), lr, beta1, beta2, eps, wd, stream),
+            "res_adamw_multi6");
+        check_launch(fk_inc_counters(nullptr, d_adam_step.mutable_data_ptr<int32_t>(), stream),
+                     "res_inc_counters");
+    }
+
+    void round(const torch::Tensor &idx, int64_t adam_step_start) {
+        TORCH_CHECK(idx.sizes() == idx_buf.sizes() && idx.scalar_type() == torch::kInt64 &&
+                        idx.device() == idx_buf.device(),
+                    "idx must be [steps_per_round, batch] int64 on the trainer's device");
+        idx_buf.copy_(idx);
+        d_adam_step.fill_(static_cast<int32_t>(adam_step_start));
+#ifndef USE_ROCM
+        const auto dev_idx = x_cur_norm.device().index();
+        c10::cuda::CUDAGuard device_guard(dev_idx);
+        auto caller_stream = at::cuda::getCurrentCUDAStream(dev_idx);
+        if (!cap_stream) {
+            cap_stream = capture_stream(dev_idx);
+            check_launch(static_cast<int>(cudaEventCreateWithFlags(&ev_ready, cudaEventDisableTiming)),
+                         "res_event_create_ready");
+            check_launch(static_cast<int>(cudaEventCreateWithFlags(&ev_done, cudaEventDisableTiming)),
+                         "res_event_create_done");
+        }
+        check_launch(static_cast<int>(cudaEventRecord(ev_ready, caller_stream.stream())),
+                     "res_event_record_ready");
+        check_launch(static_cast<int>(cudaStreamWaitEvent(cap_stream->stream(), ev_ready, 0)),
+                     "res_stream_wait_ready");
+        {
+            c10::cuda::CUDAStreamGuard guard(*cap_stream);
+            void *s_ptr = static_cast<void *>(cap_stream->stream());
+            if (!graph) {
+                tgt_x.zero_();
+                tgt_h0.zero_();
+                tgt_h1.zero_();
+                x_b.zero_();
+                h0.zero_();
+                h1.zero_();
+                d_out.zero_();
+                d_h1_pre.zero_();
+                d_h0_pre.zero_();
+                for (int64_t off = 0; off < round_rows; off += tgt_chunk) {
+                    const int64_t take = std::min(tgt_chunk, round_rows - off);
+                    torch::Tensor tx = (take == tgt_chunk) ? tgt_x : tgt_x.narrow(0, 0, take);
+                    torch::Tensor th0 = (take == tgt_chunk) ? tgt_h0 : tgt_h0.narrow(0, 0, take);
+                    torch::Tensor th1 = (take == tgt_chunk) ? tgt_h1 : tgt_h1.narrow(0, 0, take);
+                    torch::Tensor tout = (take == tgt_chunk) ? tgt_out : tgt_out.narrow(0, 0, take);
+                    at::addmm_out(th0, b0, tx, w0_t);
+                    at::addmm_out(th1, b1, th0, w1_t);
+                    at::addmm_out(tout, b2, th1, w2_t);
+                }
+                at::addmm_out(h0_pre, b0, x_b, w0_t);
+                at::addmm_out(h1_pre, b1, h0, w1_t);
+                at::addmm_out(out, b2, h1, w2_t);
+                at::mm_out(g_w2, d_out_t, h1);
+                at::mm_out(d_h1, d_out, w2);
+                at::mm_out(g_w1, d_h1_pre_t, h0);
+                at::mm_out(d_h0, d_h1_pre, w1);
+                at::mm_out(g_w0, d_h0_pre_t, x_b);
+
+                auto captured = std::make_unique<at::cuda::CUDAGraph>();
+                captured->capture_begin({0, 0}, cudaStreamCaptureModeThreadLocal);
+                try {
+                    emit_targets(s_ptr);
+                    for (int64_t step = 0; step < steps_per_round; ++step) {
+                        emit_step(step, step + 1 == steps_per_round, s_ptr);
+                    }
+                    captured->capture_end();
+                } catch (...) {
+                    cudaGraph_t partial = nullptr;
+                    if (cudaStreamEndCapture(cap_stream->stream(), &partial) == cudaSuccess &&
+                        partial != nullptr) {
+                        cudaGraphDestroy(partial);
+                    }
+                    (void)cudaGetLastError();
+                    (void)captured.release();
+                    capture_streams().erase(dev_idx);
+                    cap_stream.reset();
+                    throw;
+                }
+                graph = std::move(captured);
+            }
+            graph->replay();
+            check_launch(static_cast<int>(cudaEventRecord(ev_done, cap_stream->stream())),
+                         "res_event_record_done");
+        }
+        check_launch(static_cast<int>(cudaStreamWaitEvent(caller_stream.stream(), ev_done, 0)),
+                     "res_caller_wait_done");
+#else
+        void *s_ptr = current_stream(x_cur_norm);
+        emit_targets(s_ptr);
+        for (int64_t step = 0; step < steps_per_round; ++step) {
+            emit_step(step, step + 1 == steps_per_round, s_ptr);
+        }
+#endif
+    }
+};
+
+} // namespace
+
+extern "C" {
+
+// Caching-allocator bytes on `device` after returning every cached block to the driver: what
+// is still allocated, and what is still reserved (live blocks plus pools that cannot be freed).
+// CUDA only; the graph pools it exists to audit are a CUDA-graph feature.
+int fk_cuda_settled_memory_cpp(int64_t device, int64_t *allocated_out, int64_t *reserved_out) {
+    last_error.clear();
+    try {
+#ifdef USE_ROCM
+        TORCH_CHECK(false, "fk_cuda_settled_memory is CUDA-only");
+#else
+        const auto index = static_cast<c10::DeviceIndex>(device);
+        c10::cuda::CUDAGuard guard(index);
+        TORCH_CHECK(cudaDeviceSynchronize() == cudaSuccess, "device synchronize failed");
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        const auto stats = c10::cuda::CUDACachingAllocator::getDeviceStats(index);
+        const auto all = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
+        *allocated_out = stats.allocated_bytes[all].current;
+        *reserved_out = stats.reserved_bytes[all].current;
+        return 0;
+#endif
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
+}
+
+int fk_costate_trainer_new_cpp(
+    const void *x_norm_p, const void *y_psi_norm_p, const void *y_hold_p,
+    const void *w0_p, const void *b0_p,
+    const void *w1_p, const void *b1_p,
+    const void *w2_p, const void *b2_p,
+    const void *m0_p, const void *v0_p,
+    const void *m1_p, const void *v1_p,
+    const void *m2_p, const void *v2_p,
+    const void *m3_p, const void *v3_p,
+    const void *m4_p, const void *v4_p,
+    const void *m5_p, const void *v5_p,
+    int64_t steps_per_round, int64_t batch,
+    double lr, double beta1, double beta2, double eps, double wd, void **trainer_out) {
+    last_error.clear();
+    try {
+        torch::NoGradGuard no_grad;
+        auto t = std::make_unique<CostateTrainer>();
+        t->x_norm = borrow(x_norm_p);
+        t->y_psi_norm = borrow(y_psi_norm_p);
+        t->y_hold = borrow(y_hold_p);
+        t->w0 = borrow(w0_p);
+        t->b0 = borrow(b0_p);
+        t->w1 = borrow(w1_p);
+        t->b1 = borrow(b1_p);
+        t->w2 = borrow(w2_p);
+        t->b2 = borrow(b2_p);
+        t->m0 = borrow(m0_p);
+        t->v0 = borrow(v0_p);
+        t->m1 = borrow(m1_p);
+        t->v1 = borrow(v1_p);
+        t->m2 = borrow(m2_p);
+        t->v2 = borrow(v2_p);
+        t->m3 = borrow(m3_p);
+        t->v3 = borrow(v3_p);
+        t->m4 = borrow(m4_p);
+        t->v4 = borrow(v4_p);
+        t->m5 = borrow(m5_p);
+        t->v5 = borrow(v5_p);
+
+        // The graph reads these through raw pointers, so a silent `.contiguous()` copy would
+        // detach it from the caller's later in-place writes.
+        for (const auto &[tensor, name] :
+             {std::pair{&t->x_norm, "x_norm"}, {&t->y_psi_norm, "y_psi_norm"},
+              {&t->y_hold, "y_hold"}, {&t->w0, "w0"}, {&t->b0, "b0"}, {&t->w1, "w1"},
+              {&t->b1, "b1"}, {&t->w2, "w2"}, {&t->b2, "b2"}, {&t->m0, "m0"},
+              {&t->v0, "v0"}, {&t->m1, "m1"}, {&t->v1, "v1"}, {&t->m2, "m2"},
+              {&t->v2, "v2"}, {&t->m3, "m3"}, {&t->v3, "v3"}, {&t->m4, "m4"},
+              {&t->v4, "v4"}, {&t->m5, "m5"}, {&t->v5, "v5"}}) {
+            check_fp32_cuda(*tensor, name);
+            TORCH_CHECK(tensor->is_contiguous(), name, " must be contiguous");
+        }
+        TORCH_CHECK(steps_per_round > 0 && batch > 0, "steps_per_round and batch must be positive");
+
+        t->steps_per_round = steps_per_round;
+        t->batch = batch;
+        t->n_feat = t->x_norm.size(1);
+        t->hidden = t->w0.size(0);
+        t->grid = t->y_psi_norm.size(1);
+        t->out_dim = 2 * t->grid;
+        TORCH_CHECK(t->w0.size(1) == t->n_feat && t->w1.size(0) == t->hidden &&
+                        t->w1.size(1) == t->hidden && t->w2.size(0) == t->out_dim &&
+                        t->w2.size(1) == t->hidden,
+                    "CostateNet parameter shape mismatch");
+        TORCH_CHECK(t->y_hold.sizes() == t->y_psi_norm.sizes() &&
+                        t->y_psi_norm.size(0) == t->x_norm.size(0),
+                    "x_norm, y_psi_norm and y_hold must share their row count");
+
+        const auto opts_f = t->x_norm.options();
+        const auto opts_i32 = opts_f.dtype(torch::kInt32);
+        const auto b = batch, h = t->hidden;
+        t->idx_buf = at::zeros({steps_per_round, batch}, opts_f.dtype(torch::kInt64));
+        t->x_b = at::empty({b, t->n_feat}, opts_f);
+        t->y_psi_b = at::empty({b, t->grid}, opts_f);
+        t->y_hold_b = at::empty({b, t->grid}, opts_f);
+        t->h0_pre = at::empty({b, h}, opts_f);
+        t->h0 = at::empty({b, h}, opts_f);
+        t->h1_pre = at::empty({b, h}, opts_f);
+        t->h1 = at::empty({b, h}, opts_f);
+        t->out = at::empty({b, t->out_dim}, opts_f);
+        t->d_out = at::empty({b, t->out_dim}, opts_f);
+        t->d_h1 = at::empty({b, h}, opts_f);
+        t->d_h1_pre = at::empty({b, h}, opts_f);
+        t->d_h0 = at::empty({b, h}, opts_f);
+        t->d_h0_pre = at::empty({b, h}, opts_f);
+        t->g_w0 = at::empty_like(t->w0);
+        t->g_b0 = at::empty_like(t->b0);
+        t->g_w1 = at::empty_like(t->w1);
+        t->g_b1 = at::empty_like(t->b1);
+        t->g_w2 = at::empty_like(t->w2);
+        t->g_b2 = at::empty_like(t->b2);
+        t->d_loss = at::zeros({1}, opts_f);
+        t->d_step_local = at::zeros({1}, opts_i32);
+        t->d_adam_step = at::zeros({1}, opts_i32);
+        t->w0_t = t->w0.t();
+        t->w1_t = t->w1.t();
+        t->w2_t = t->w2.t();
+        t->d_out_t = t->d_out.t();
+        t->d_h1_pre_t = t->d_h1_pre.t();
+        t->d_h0_pre_t = t->d_h0_pre.t();
+        t->lr = static_cast<float>(lr);
+        t->beta1 = static_cast<float>(beta1);
+        t->beta2 = static_cast<float>(beta2);
+        t->eps = static_cast<float>(eps);
+        t->wd = static_cast<float>(wd);
+        *trainer_out = static_cast<void *>(t.release());
+        return 0;
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
+}
+
+// Runs one round: `idx` ([steps_per_round, batch] int64) selects each step's rows; Adam's step
+// counter starts at `adam_step_start`. Writes the round's final-step MSE to `final_loss_out`.
+int fk_costate_trainer_round_cpp(void *trainer, const void *idx_p, int64_t adam_step_start,
+                                 double *final_loss_out) {
+    last_error.clear();
+    try {
+        torch::NoGradGuard no_grad;
+        auto *t = static_cast<CostateTrainer *>(trainer);
+        t->round(borrow(idx_p), adam_step_start);
+        if (final_loss_out != nullptr) {
+            *final_loss_out = static_cast<double>(t->d_loss.item<float>());
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
+}
+
+void fk_costate_trainer_free_cpp(void *trainer) {
+    delete static_cast<CostateTrainer *>(trainer);
+}
+
+int fk_costate_bellman_trainer_new_cpp(
+    const void *x_cur_norm_p, const void *x_nxt_norm_p,
+    const void *sigma_next_p, const void *shadow_long_p, const void *shadow_short_p,
+    const void *drift_p, const void *next_ok_p, const void *c1_p, const void *c32_p,
+    const void *reward_p, const void *kappa_p, const void *borrow_p,
+    const void *sigma_cur_p, const void *w_cap_p,
+    const void *w0_p, const void *b0_p,
+    const void *w1_p, const void *b1_p,
+    const void *w2_p, const void *b2_p,
+    const void *m0_p, const void *v0_p,
+    const void *m1_p, const void *v1_p,
+    const void *m2_p, const void *v2_p,
+    const void *m3_p, const void *v3_p,
+    const void *m4_p, const void *v4_p,
+    const void *m5_p, const void *v5_p,
+    int64_t grid, double w_max, double psi_unit,
+    int64_t steps_per_round, int64_t batch,
+    double lr, double beta1, double beta2, double eps, double wd, void **trainer_out) {
+    last_error.clear();
+    try {
+        torch::NoGradGuard no_grad;
+        auto t = std::make_unique<CostateBellmanTrainer>();
+        t->x_cur_norm = borrow(x_cur_norm_p);
+        t->x_nxt_norm = borrow(x_nxt_norm_p);
+        t->sigma_next = borrow(sigma_next_p);
+        t->shadow_long = borrow(shadow_long_p);
+        t->shadow_short = borrow(shadow_short_p);
+        t->drift = borrow(drift_p);
+        t->next_ok = borrow(next_ok_p).to(torch::kUInt8).contiguous();
+        t->c1 = borrow(c1_p);
+        t->c32 = borrow(c32_p);
+        t->reward = borrow(reward_p);
+        t->kappa = borrow(kappa_p);
+        t->borrow = borrow(borrow_p);
+        t->sigma_cur = borrow(sigma_cur_p);
+        t->w_cap = borrow(w_cap_p);
+        t->w0 = borrow(w0_p);
+        t->b0 = borrow(b0_p);
+        t->w1 = borrow(w1_p);
+        t->b1 = borrow(b1_p);
+        t->w2 = borrow(w2_p);
+        t->b2 = borrow(b2_p);
+        t->m0 = borrow(m0_p);
+        t->v0 = borrow(v0_p);
+        t->m1 = borrow(m1_p);
+        t->v1 = borrow(v1_p);
+        t->m2 = borrow(m2_p);
+        t->v2 = borrow(v2_p);
+        t->m3 = borrow(m3_p);
+        t->v3 = borrow(v3_p);
+        t->m4 = borrow(m4_p);
+        t->v4 = borrow(v4_p);
+        t->m5 = borrow(m5_p);
+        t->v5 = borrow(v5_p);
+
+        for (const auto &[tensor, name] :
+             {std::pair{&t->x_cur_norm, "x_cur_norm"}, {&t->x_nxt_norm, "x_nxt_norm"},
+              {&t->sigma_next, "sigma_next"}, {&t->shadow_long, "shadow_long"},
+              {&t->shadow_short, "shadow_short"}, {&t->drift, "drift"},
+              {&t->c1, "c1"}, {&t->c32, "c32"}, {&t->reward, "reward"},
+              {&t->kappa, "kappa"}, {&t->borrow, "borrow"}, {&t->sigma_cur, "sigma_cur"},
+              {&t->w_cap, "w_cap"},
+              {&t->w0, "w0"}, {&t->b0, "b0"}, {&t->w1, "w1"},
+              {&t->b1, "b1"}, {&t->w2, "w2"}, {&t->b2, "b2"}, {&t->m0, "m0"},
+              {&t->v0, "v0"}, {&t->m1, "m1"}, {&t->v1, "v1"}, {&t->m2, "m2"},
+              {&t->v2, "v2"}, {&t->m3, "m3"}, {&t->v3, "v3"}, {&t->m4, "m4"},
+              {&t->v4, "v4"}, {&t->m5, "m5"}, {&t->v5, "v5"}}) {
+            check_fp32_cuda(*tensor, name);
+        }
+        TORCH_CHECK(t->next_ok.is_cuda() && t->next_ok.is_contiguous(), "next_ok must be contiguous CUDA");
+        TORCH_CHECK(steps_per_round > 0 && batch > 0 && grid >= 2,
+                    "steps_per_round, batch and grid must be positive");
+        const int64_t total_m = t->x_cur_norm.size(0);
+        TORCH_CHECK(t->x_nxt_norm.sizes() == t->x_cur_norm.sizes(),
+                    "x_cur_norm and x_nxt_norm shape mismatch");
+        for (const auto *v : {&t->sigma_next, &t->shadow_long, &t->shadow_short, &t->drift,
+                              &t->next_ok, &t->c1, &t->c32, &t->reward, &t->kappa, &t->borrow,
+                              &t->sigma_cur, &t->w_cap}) {
+            TORCH_CHECK(v->dim() == 1 && v->size(0) == total_m,
+                        "panel vector length must equal x_cur_norm rows");
+        }
+
+        t->steps_per_round = steps_per_round;
+        t->batch = batch;
+        t->round_rows = steps_per_round * batch;
+        t->tgt_chunk = std::min(t->round_rows, CostateBellmanTrainer::kTgtChunkMax);
+        t->n_feat = t->x_cur_norm.size(1);
+        t->hidden = t->w0.size(0);
+        t->grid = grid;
+        t->out_dim = 2 * grid;
+        t->w_max = static_cast<float>(w_max);
+        t->psi_unit = static_cast<float>(psi_unit);
+        TORCH_CHECK(t->w0.size(1) == t->n_feat && t->w1.size(0) == t->hidden &&
+                        t->w1.size(1) == t->hidden && t->w2.size(0) == t->out_dim &&
+                        t->w2.size(1) == t->hidden,
+                    "CostateNet parameter shape mismatch");
+
+        const auto opts_f = t->x_cur_norm.options();
+        const auto opts_i32 = opts_f.dtype(torch::kInt32);
+        const auto b = batch, h = t->hidden, tc = t->tgt_chunk, rr = t->round_rows;
+        t->idx_buf = at::zeros({steps_per_round, batch}, opts_f.dtype(torch::kInt64));
+        t->tgt_x = at::empty({tc, t->n_feat}, opts_f);
+        t->tgt_h0 = at::empty({tc, h}, opts_f);
+        t->tgt_h1 = at::empty({tc, h}, opts_f);
+        t->tgt_out = at::empty({tc, t->out_dim}, opts_f);
+        t->y_psi_round = at::empty({rr, grid}, opts_f);
+        t->y_hold_round = at::empty({rr, grid}, opts_f);
+
+        t->x_b = at::empty({b, t->n_feat}, opts_f);
+        t->h0_pre = at::empty({b, h}, opts_f);
+        t->h0 = at::empty({b, h}, opts_f);
+        t->h1_pre = at::empty({b, h}, opts_f);
+        t->h1 = at::empty({b, h}, opts_f);
+        t->out = at::empty({b, t->out_dim}, opts_f);
+        t->d_out = at::empty({b, t->out_dim}, opts_f);
+        t->d_h1 = at::empty({b, h}, opts_f);
+        t->d_h1_pre = at::empty({b, h}, opts_f);
+        t->d_h0 = at::empty({b, h}, opts_f);
+        t->d_h0_pre = at::empty({b, h}, opts_f);
+        t->g_w0 = at::empty_like(t->w0);
+        t->g_b0 = at::empty_like(t->b0);
+        t->g_w1 = at::empty_like(t->w1);
+        t->g_b1 = at::empty_like(t->b1);
+        t->g_w2 = at::empty_like(t->w2);
+        t->g_b2 = at::empty_like(t->b2);
+        t->d_loss = at::zeros({1}, opts_f);
+        t->d_adam_step = at::zeros({1}, opts_i32);
+        t->w0_t = t->w0.t();
+        t->w1_t = t->w1.t();
+        t->w2_t = t->w2.t();
+        t->d_out_t = t->d_out.t();
+        t->d_h1_pre_t = t->d_h1_pre.t();
+        t->d_h0_pre_t = t->d_h0_pre.t();
+        t->lr = static_cast<float>(lr);
+        t->beta1 = static_cast<float>(beta1);
+        t->beta2 = static_cast<float>(beta2);
+        t->eps = static_cast<float>(eps);
+        t->wd = static_cast<float>(wd);
+        *trainer_out = static_cast<void *>(t.release());
+        return 0;
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
+}
+
+int fk_costate_bellman_trainer_round_cpp(void *trainer, const void *idx_p,
+                                         int64_t adam_step_start, int64_t sync_loss,
+                                         double *final_loss_out) {
+    last_error.clear();
+    try {
+        torch::NoGradGuard no_grad;
+        auto *t = static_cast<CostateBellmanTrainer *>(trainer);
+        t->round(borrow(idx_p), adam_step_start);
+        if (sync_loss != 0 && final_loss_out != nullptr) {
+            *final_loss_out = static_cast<double>(t->d_loss.item<float>());
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
+}
+
+void fk_costate_bellman_trainer_free_cpp(void *trainer) {
+    delete static_cast<CostateBellmanTrainer *>(trainer);
+}
+
+int fk_res_costate_bellman_trainer_new_cpp(
+    const void *x_cur_norm_p, const void *x_nxt_norm_p,
+    const void *r_nxt_p, const void *kap_nxt_p, const void *bor_nxt_p,
+    const void *scale_nxt_p, const void *drift_p, const void *next_ok_p,
+    const void *c1_nxt_p, const void *c32_nxt_p, const void *scale_cur_p,
+    const void *w_cap_p,
+    const void *w0_p, const void *b0_p,
+    const void *w1_p, const void *b1_p,
+    const void *w2_p, const void *b2_p,
+    const void *m0_p, const void *v0_p,
+    const void *m1_p, const void *v1_p,
+    const void *m2_p, const void *v2_p,
+    const void *m3_p, const void *v3_p,
+    const void *m4_p, const void *v4_p,
+    const void *m5_p, const void *v5_p,
+    int64_t grid, double w_max,
+    int64_t steps_per_round, int64_t batch,
+    double lr, double beta1, double beta2, double eps, double wd, void **trainer_out) {
+    last_error.clear();
+    try {
+        torch::NoGradGuard no_grad;
+        auto t = std::make_unique<ResCostateBellmanTrainer>();
+        t->x_cur_norm = borrow(x_cur_norm_p);
+        t->x_nxt_norm = borrow(x_nxt_norm_p);
+        t->r_nxt = borrow(r_nxt_p);
+        t->kap_nxt = borrow(kap_nxt_p);
+        t->bor_nxt = borrow(bor_nxt_p);
+        t->scale_nxt = borrow(scale_nxt_p);
+        t->drift = borrow(drift_p);
+        t->next_ok = borrow(next_ok_p);
+        t->c1_nxt = borrow(c1_nxt_p);
+        t->c32_nxt = borrow(c32_nxt_p);
+        t->scale_cur = borrow(scale_cur_p);
+        t->w_cap = borrow(w_cap_p);
+        t->w0 = borrow(w0_p); t->b0 = borrow(b0_p);
+        t->w1 = borrow(w1_p); t->b1 = borrow(b1_p);
+        t->w2 = borrow(w2_p); t->b2 = borrow(b2_p);
+        t->m0 = borrow(m0_p); t->v0 = borrow(v0_p);
+        t->m1 = borrow(m1_p); t->v1 = borrow(v1_p);
+        t->m2 = borrow(m2_p); t->v2 = borrow(v2_p);
+        t->m3 = borrow(m3_p); t->v3 = borrow(v3_p);
+        t->m4 = borrow(m4_p); t->v4 = borrow(v4_p);
+        t->m5 = borrow(m5_p); t->v5 = borrow(v5_p);
+        for (const auto &[tensor, name] :
+             {std::pair{&t->x_cur_norm, "x_cur_norm"}, {&t->x_nxt_norm, "x_nxt_norm"},
+              {&t->r_nxt, "r_nxt"}, {&t->kap_nxt, "kap_nxt"}, {&t->bor_nxt, "bor_nxt"},
+              {&t->scale_nxt, "scale_nxt"}, {&t->drift, "drift"},
+              {&t->c1_nxt, "c1_nxt"}, {&t->c32_nxt, "c32_nxt"},
+              {&t->scale_cur, "scale_cur"}, {&t->w_cap, "w_cap"},
+              {&t->w0, "w0"}, {&t->b0, "b0"}, {&t->w1, "w1"},
+              {&t->b1, "b1"}, {&t->w2, "w2"}, {&t->b2, "b2"}, {&t->m0, "m0"},
+              {&t->v0, "v0"}, {&t->m1, "m1"}, {&t->v1, "v1"}, {&t->m2, "m2"},
+              {&t->v2, "v2"}, {&t->m3, "m3"}, {&t->v3, "v3"}, {&t->m4, "m4"},
+              {&t->v4, "v4"}, {&t->m5, "m5"}, {&t->v5, "v5"}}) {
+            check_fp32_cuda(*tensor, name);
+        }
+        TORCH_CHECK(t->next_ok.is_cuda() && t->next_ok.is_contiguous(), "next_ok must be contiguous CUDA");
+        TORCH_CHECK(steps_per_round > 0 && batch > 0 && grid >= 3 && (grid & 1) == 1,
+                    "steps_per_round, batch must be positive and grid odd >= 3");
+        const int64_t total_m = t->x_cur_norm.size(0);
+        TORCH_CHECK(t->x_nxt_norm.sizes() == t->x_cur_norm.sizes(), "x shape mismatch");
+        for (const auto *v : {&t->r_nxt, &t->kap_nxt, &t->bor_nxt, &t->scale_nxt, &t->drift,
+                              &t->next_ok, &t->c1_nxt, &t->c32_nxt, &t->scale_cur, &t->w_cap}) {
+            TORCH_CHECK(v->dim() == 1 && v->size(0) == total_m, "panel vector length mismatch");
+        }
+        t->steps_per_round = steps_per_round;
+        t->batch = batch;
+        t->round_rows = steps_per_round * batch;
+        t->tgt_chunk = std::min(t->round_rows, ResCostateBellmanTrainer::kTgtChunkMax);
+        t->n_feat = t->x_cur_norm.size(1);
+        t->hidden = t->w0.size(0);
+        t->grid = grid;
+        t->w_max = static_cast<float>(w_max);
+        TORCH_CHECK(t->w0.size(1) == t->n_feat && t->w1.size(0) == t->hidden &&
+                        t->w1.size(1) == t->hidden && t->w2.size(0) == t->grid &&
+                        t->w2.size(1) == t->hidden,
+                    "ResCostateNet parameter shape mismatch");
+
+        const auto opts_f = t->x_cur_norm.options();
+        const auto opts_i32 = opts_f.dtype(torch::kInt32);
+        const auto b = batch, h = t->hidden, tc = t->tgt_chunk, rr = t->round_rows;
+        t->idx_buf = at::zeros({steps_per_round, batch}, opts_f.dtype(torch::kInt64));
+        t->tgt_x = at::empty({tc, t->n_feat}, opts_f);
+        t->tgt_h0 = at::empty({tc, h}, opts_f);
+        t->tgt_h1 = at::empty({tc, h}, opts_f);
+        t->tgt_out = at::empty({tc, grid}, opts_f);
+        t->y_cont_round = at::empty({rr, grid}, opts_f);
+
+        t->x_b = at::empty({b, t->n_feat}, opts_f);
+        t->h0_pre = at::empty({b, h}, opts_f);
+        t->h0 = at::empty({b, h}, opts_f);
+        t->h1_pre = at::empty({b, h}, opts_f);
+        t->h1 = at::empty({b, h}, opts_f);
+        t->out = at::empty({b, grid}, opts_f);
+        t->d_out = at::empty({b, grid}, opts_f);
+        t->d_h1 = at::empty({b, h}, opts_f);
+        t->d_h1_pre = at::empty({b, h}, opts_f);
+        t->d_h0 = at::empty({b, h}, opts_f);
+        t->d_h0_pre = at::empty({b, h}, opts_f);
+        t->g_w0 = at::empty_like(t->w0);
+        t->g_b0 = at::empty_like(t->b0);
+        t->g_w1 = at::empty_like(t->w1);
+        t->g_b1 = at::empty_like(t->b1);
+        t->g_w2 = at::empty_like(t->w2);
+        t->g_b2 = at::empty_like(t->b2);
+        t->d_loss = at::zeros({1}, opts_f);
+        t->d_adam_step = at::zeros({1}, opts_i32);
+        t->w0_t = t->w0.t();
+        t->w1_t = t->w1.t();
+        t->w2_t = t->w2.t();
+        t->d_out_t = t->d_out.t();
+        t->d_h1_pre_t = t->d_h1_pre.t();
+        t->d_h0_pre_t = t->d_h0_pre.t();
+        t->lr = static_cast<float>(lr);
+        t->beta1 = static_cast<float>(beta1);
+        t->beta2 = static_cast<float>(beta2);
+        t->eps = static_cast<float>(eps);
+        t->wd = static_cast<float>(wd);
+        *trainer_out = static_cast<void *>(t.release());
+        return 0;
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
+}
+
+int fk_res_costate_bellman_trainer_round_cpp(void *trainer, const void *idx_p,
+                                             int64_t adam_step_start, int64_t sync_loss,
+                                             double *final_loss_out) {
+    last_error.clear();
+    try {
+        torch::NoGradGuard no_grad;
+        auto *t = static_cast<ResCostateBellmanTrainer *>(trainer);
+        t->round(borrow(idx_p), adam_step_start);
+        if (sync_loss != 0 && final_loss_out != nullptr) {
+            *final_loss_out = static_cast<double>(t->d_loss.item<float>());
+        }
+        return 0;
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
+}
+
+void fk_res_costate_bellman_trainer_free_cpp(void *trainer) {
+    delete static_cast<ResCostateBellmanTrainer *>(trainer);
+}
+
+int fk_os_costate_targets_tensors(
+    const void *bar_psi_cont_p, const void *ret_res_p, const void *kap_p,
+    const void *bor_p, const void *drift_p, const void *c1_p, const void *c32_p,
+    const void *elig_p, double w_max, double w_cap, double beta, void **outputs) {
+    last_error.clear();
+    try {
+        torch::NoGradGuard no_grad;
+        const torch::Tensor bar_psi_cont = borrow(bar_psi_cont_p).contiguous();
+        const torch::Tensor ret_res = borrow(ret_res_p).contiguous();
+        const torch::Tensor kap = borrow(kap_p).contiguous();
+        const torch::Tensor bor = borrow(bor_p).contiguous();
+        const torch::Tensor drift = borrow(drift_p).contiguous();
+        const torch::Tensor c1 = borrow(c1_p).contiguous();
+        const torch::Tensor c32 = borrow(c32_p).contiguous();
+        const torch::Tensor elig = borrow(elig_p).to(torch::kUInt8).contiguous();
+
+        check_fp32_cuda(bar_psi_cont, "bar_psi_cont");
+        check_fp32_cuda(ret_res, "ret_res");
+        check_fp32_cuda(kap, "kap");
+        check_fp32_cuda(bor, "bor");
+        check_fp32_cuda(drift, "drift");
+        check_fp32_cuda(c1, "c1");
+        check_fp32_cuda(c32, "c32");
+        TORCH_CHECK(elig.is_cuda(), "elig must be on CUDA");
+        TORCH_CHECK(bar_psi_cont.dim() == 3, "bar_psi_cont must be [T, N, G]");
+        const int64_t t_days = bar_psi_cont.size(0);
+        const int64_t n_stocks = bar_psi_cont.size(1);
+        const int64_t grid = bar_psi_cont.size(2);
+        auto check_tn = [&](const torch::Tensor &t, const char *name) {
+            TORCH_CHECK(t.dim() == 2 && t.size(0) == t_days && t.size(1) == n_stocks,
+                        name, " must have shape [T, N]");
+        };
+        check_tn(ret_res, "ret_res");
+        check_tn(kap, "kap");
+        check_tn(bor, "bor");
+        check_tn(drift, "drift");
+        check_tn(c1, "c1");
+        check_tn(c32, "c32");
+        check_tn(elig, "elig");
+
+        c10::cuda::CUDAGuard device_guard(bar_psi_cont.device());
+        torch::Tensor y_ret = at::empty({t_days, n_stocks, grid}, bar_psi_cont.options());
+        torch::Tensor y_kcont = at::empty({t_days, n_stocks, grid}, bar_psi_cont.options());
+        torch::Tensor d_hold = at::empty({t_days, n_stocks, grid}, bar_psi_cont.options());
+
+        check_launch(
+            fk_os_costate_targets(
+                bar_psi_cont.const_data_ptr<float>(), ret_res.const_data_ptr<float>(),
+                kap.const_data_ptr<float>(), bor.const_data_ptr<float>(),
+                drift.const_data_ptr<float>(), c1.const_data_ptr<float>(),
+                c32.const_data_ptr<float>(), elig.const_data_ptr<uint8_t>(),
+                y_ret.mutable_data_ptr<float>(), y_kcont.mutable_data_ptr<float>(),
+                d_hold.mutable_data_ptr<float>(), t_days, n_stocks, static_cast<int>(grid),
+                static_cast<float>(w_max), static_cast<float>(w_cap), static_cast<float>(beta),
+                current_stream(bar_psi_cont)),
+            "os_costate_targets");
+
+        outputs[0] = static_cast<void *>(new torch::Tensor(std::move(y_ret)));
+        outputs[1] = static_cast<void *>(new torch::Tensor(std::move(y_kcont)));
+        outputs[2] = static_cast<void *>(new torch::Tensor(std::move(d_hold)));
+        return 0;
+    } catch (const std::exception &error) {
+        last_error = error.what();
+    } catch (...) {
+        last_error = "unknown C++ exception";
+    }
+    return -1;
 }
 }

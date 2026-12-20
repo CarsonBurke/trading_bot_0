@@ -1,6 +1,115 @@
-,o# Top-run ledger
+# Top-run ledger
 
-Updated: 2026-09-21. Replace current standings after every completed matched comparison; keep only decision-changing history. Accuracy means observable future-price/return accuracy, never latent JEPA loss. No production promotion or terminal-test claim from these development panels.
+Updated: 2026-12-18. Replace current standings after every completed matched comparison; keep only decision-changing history. Accuracy means observable future-price/return accuracy, never latent JEPA loss. No production promotion or terminal-test claim from these development panels.
+
+## Rollout-free RL-as-SSL (`os-cpi` `v19–v20`, 5-seed confirmation, Jobs 43789–43802, 2026-12-18)
+
+Protocol: frozen `ntp_mtp_v13b_pw80_intra` L1 (`l1_seed_{seed}.safetensors`) + freshly trained L2 `OsBackbone` (`64×2`, `pers_warmup=80`, `intraday_surp_only=true`, `beta_15m`), dev walk-forward 2022–2025 (**2026 LOCKED**), **5 seeds (`202, 101, 303, 404, 505`)**, `eval_truth` (`1×/2×/3×`), gammas `10, 20, 40`, honest cumulative dev trial count **`M = 240`**.
+Each backbone is evaluated apples-to-apples with exact `GP-Heff` vs 14-param rollout-free `DirectScan RL` (`O(log T)` `affine_clamp_scan_zero_b`, `theta=0 == GP-Heff`, zero-mean 64-bin distributional risk `q_net` + cost/dispersion Constantinides band `h_net`, exact 1.0× IBKR costs + softened `$0.50` min-ticket).
+
+| 5-Seed Matched Comparison (`g=20`, Dev 2022–2025) | ExSh 1× | 2× | 3× | CAGR | Vol | MaxDD | TO/d | Cost | DS−GP paired net 1× (NW t) | 3× (NW t) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Frozen `v13b GP-Heff` (43410 ref, champion) | **+0.886 ± 0.073** | **+0.655** | **+0.424** | — | — | −7.86% | 0.103 | 2.27% | — | — |
+| `v19 Base` + `GP-Heff` (43790, fresh L2 seeds) | +0.791 ± 0.098 | +0.539 | +0.288 | +12.10% | 9.9% | −8.42% | 0.115 | 2.48% | — | — |
+| `v19 Base` + `DirectScan RL` (43790) | +0.834 ± 0.084 | +0.616 | +0.398 | +12.38% | 9.7% | −8.18% | 0.103 | 2.10% | — | — |
+| `v20 CS+Sec14` + `GP-Heff` (43802) | +0.840 ± 0.043 | +0.577 | +0.314 | +12.15% | 9.2% | −7.55% | 0.113 | 2.40% | — | — |
+| **`v20 CS+Sec14` + `DirectScan RL` (43802)** | **+0.883 ± 0.060** | +0.635 | +0.388 | +12.28% | **8.9%** | **−6.94%** | 0.109 | **2.19%** | +0.09%/yr (+0.14) | +0.50%/yr (+0.81) |
+| `v20 CS+Sec14+L1Lat128` + `GP-Heff` (43801) | +0.680 ± 0.212 | +0.368 | +0.056 | +10.20% | 8.1% | −6.73% | 0.108 | 2.42% | — | — |
+| `v20 CS+Sec14+L1Lat128` + `DirectScan RL` (43801) | +0.721 ± 0.132 | +0.427 | +0.132 | +10.21% | 7.9% | −6.67% | 0.106 | 2.25% | −0.00%/yr (−0.01) | +0.34%/yr (+0.69) |
+
+Plain-truth assessment:
+- **`CrossStockLatentBlock` + strictly-causal beta-adjusted 14-sector ETFs (`CS+Sec14`)** cleanly beat the matched fresh-seed `Base` backbone across all 5 seeds (`g=20 GP-Heff`: `+0.840 ± 0.043` vs `+0.791 ± 0.098`, winning 4/4 years and cutting 5-seed std 2.3×; `g=40`: `+0.676` vs `+0.603`; `g=10` std `±0.018` vs `±0.113`).
+- **Physics-exact 14-param rollout-free `DirectScan RL` (`v20`)** beat `GP-Heff` on all 3 gammas across 5 seeds (`43802`: `g=10 +0.872 vs +0.862`, `g=20 +0.883 vs +0.840`, `g=40 +0.692 vs +0.676`; `3/5` seed wins on each; statistically significant 3× cost-stress gain at `g=40`: `+0.80%/yr`, NW `t=+2.10`, `3× ExSh +0.074 vs −0.076`) and cut MaxDD (`−6.94%` vs `−7.55%`) and annual trade cost (`2.19%` vs `2.40%`), though 1× paired net return diff at `g=20` is small (`+0.09%/yr`, NW `t=+0.14`).
+- **Frozen 128-d L1 15:25 latents (`--use-l1-latents`, 43801)** looked promising on 1 seed (`s=202 g=10 +0.967`), but **failed across 5 seeds** (`g=20 +0.680 ± 0.212` vs `+0.840 ± 0.043`), closing that open question. Single-seed ablations of `--econ-ssl` (43781), `--use-style-etfs` (43796), and `--oos-actor` with unlocked `dw_h` (43798) also did not beat `v20 CS+Sec14`.
+- **Ceiling check**: Combined `v20 CS+Sec14 + DirectScan RL` (`+0.883 ± 0.060`, `DD −6.94%`, `DSR 0.24` at `M=240`) improves `+0.092` ExSh over matched fresh-seed `Base GP-Heff` (`+0.791 ± 0.098`) and matches frozen `v13b GP-Heff` (`+0.886 ± 0.073`, `DD −7.86%`) with lower seed variance and smaller MaxDD, but does **not** break past the ~`0.9` Sharpe / `12–15%` CAGR pure-OHLCV ceiling. Materially higher net PnL requires genuinely orthogonal non-OHLCV data (e.g., PIT SEC fundamentals / earnings / revisions / options IV, not currently present in `long_data/`).
+
+## Decision layer vNext (1-seed dev exploration, Jobs 43422–43426, 2026-12-16)
+
+Protocol: frozen `ntp_mtp_v13b_pw80_intra` (`--eval-only`, `--frontier-vnext`), dev 2022–2025, **1 seed (`s=202`, unconfirmed)**, `eval_truth`, `--soft-pca-k 0` (except 43423 which tested `--soft-pca-k 8`).
+Each job evaluated 3 arms × 3 gammas = 9 trials; honest cumulative dev trial count is **`M = 122 + 45 = 167`** (the job logs incremented `--n-trials` by +1/job instead of +9/job, overstating DSR).
+
+| gamma = 20 (`s=202`, `pca=0`, 1 seed) | ExSh 1× | 2× | 3× | G | TO/d | MaxDD | paired net diff 1× (NW t) | 3× (NW t) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GP-Heff (champion)** | **+0.926** | +0.700 | +0.473 | 1.63 | 0.105 | −8.98% | — | — |
+| `Exact-ResC` (43422, residual Bellman + exact nonlinear solver) | +0.720 | +0.636 | +0.553 | 1.35 | 0.027 | −8.24% | −3.38%/yr (−2.18) | −0.20%/yr (−0.13) |
+| `Exact-CalC-L1` (43424, causal `b_cal`, `wd=1e-4`) | +0.823 | +0.724 | **+0.625** | 1.56 | 0.038 | −7.85% | −1.85%/yr (−1.63) | +0.91%/yr (+0.78) |
+| `Scan-E2E` (43425, quadratic utility — leverage collapse) | +0.770 | +0.514 | +0.257 | 0.61 | 0.029 | −3.99% | −6.43%/yr (−2.24) | −3.79%/yr (−1.33) |
+| `Scan-Sh12` (43426, pooled-std DRO Net Sharpe, 18 params) | +0.971 | +0.769 | +0.567 | 1.54 | 0.079 | −7.21% | −0.50%/yr (−0.70) | +0.39%/yr (+0.55) |
+
+Plain-truth assessment (confirmed by independent review):
+- **GP-Heff remains the champion.** No confirmed multi-seed improvement exists.
+- **`Exact-CalC` (`ResCostateNet` + `solve_exact_costate_portfolio`)** is genuinely principled (exact concave multi-stock solver, no linearization or `D` head) and beats GP-Heff at 2×/3× cost stress (`g=40` 3×: `+0.465` vs `+0.103`, `+1.87%/yr`, NW `t=+2.43`, 1 seed), but loses at 1× cost due to cube-root stochastic band widening (`TO/d=0.037` vs `0.105`) and stalled constant-LR TD precision (`RMSE(C) ~ 0.15 c1`).
+- **`--soft-pca-k 8` (43423)** hurt both GP-Heff (`+0.926 -> +0.547`) and `Exact-ResC` (`+0.720 -> +0.045`; also compounded by a `qp_unit` bug now fixed). Abandoned.
+- **`Scan-Sh12` / `Scan-Sh123` (43426)** lifted 1×/2×/3× ExSh across all 3 gammas (`g=10`: `+1.079` vs `+0.987`, DD `−8.94%` vs `−12.97%`; `g=20`: `+0.971` vs `+0.926`; `g=40`: `+0.814` vs `+0.749`), **but** (a) raw paired net return at 1× was `−0.43%` to `−0.53%/yr` (`t = −0.35..−0.71`, gain comes from 10–15% lower vol/DD), (b) it trains `alpha_w[9]` on in-sample L1/L2 training days with no validation and has a `clamp_scan`-vs-QP mismatch (making it a GP-Heff crutch under `GEMINI.md` §3), and (c) inspecting its learned weights showed `ntp/l1/skew/tail ≈ 0` — the entire effect came from just two non-alpha terms: 64-bin distributional variance scaling (`k_var_rel = +0.34..+0.58`) and wider no-trade bands (`h0 = −0.21..−0.47`).
+- **Real bottleneck is the L1→L2 forecaster, not the frozen-`v13b` decision layer**: in `v13b` (`36958/stdout.log`), `MacroDailyNet` (`CrossStock = false`, 8 unsigned 5m scalars) flipped `60d CS_IC` to `−0.0881` in 2023 (vs `DailyOnly +0.1124`) and lost `−0.64 ExSh` to `Factorized 5mRisk` in 2024 (`+1.251` vs `+1.889`). Next priority: principled L1→L2 forecaster upgrade (`CrossStockLatentBlock` + low-rank L1 latent interface + decoupled/coherent heads) evaluated on observable OOS IC/CRPS and net `eval_truth` ExSh.
+
+## Decision layer for the `ntp_mtp` champion: GP-Heff vs costate controllers (2026-12-15)
+
+Protocol: frozen `ntp_mtp_v13b_pw80_intra` forecasts (`--eval-only`); controllers differ only in the decision layer.
+Dev walk-forward 2022–2025, seeds 202/101/303/404/505, M = 76, `eval_truth` truth accounting. Learned controllers train
+only on out-of-sample forecast panels from earlier walk-forward years. Details, predictions and diagnostics are in
+[costate_control.md](costate_control.md) (Stage C). Job 43404.
+
+| gamma = 20 | ExSh 1× | 3× | TO/d | dExSh vs GP | seed wins | paired net diff 1× (NW t) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GP-Heff (champion)** | **+0.901 ± 0.062** | +0.450 | 0.098 | — | — | — |
+| Learned costate (Bellman SSL) | +0.828 ± 0.127 | +0.439 | 0.108 | −0.073 | 2/5 | −1.69%/yr (−1.09) |
+| E2E bands (GP + linear corrections) | +0.806 ± 0.092 | +0.339 | 0.110 | −0.095 | 0/5 | −0.76%/yr (−1.48) |
+| Exact CE costate | +0.733 ± 0.096 | +0.145 | 0.172 | −0.168 | 0/5 | −1.38%/yr (−1.59) |
+
+GP stays at every gamma. The best 3× row is the learned costate at gamma 40 (+0.429 vs GP +0.122, paired 3× t = +1.18).
+Per-bar control audit (job 43405, [per_bar_costate.md](per_bar_costate.md)): the frozen L1 backbone's intraday forecasts have real but tiny edge (midday rank IC ≈ 0.01, t 5–9). That is only 0.1–1bp per leg against a 5–9bp round trip, so per-bar decisions can only time the daily alpha, worth at most about +0.05 ExSh. Open question: does the full 128-d L1 latent at 15:25, rather than the 8 head scalars L2 reads today, add daily forecast accuracy?
+
+## Decision layer: in-fold latent costate vs GP (2026-12-16)
+
+Protocol: frozen `ntp_mtp_v13b_pw80_intra` (`--eval-only`, `--frontier-latent`), dev 2022–2025, 5 seeds, M = 82, `eval_truth`.
+The costate head trains inside each fold on every training day of that fold's backbone (L2 + L1 latents + 13 base inputs).
+Details: [latent_costate.md](latent_costate.md). Job 43407.
+
+| gamma = 20 | ExSh 1× | 3× | TO/d | dExSh vs GP | seed wins | paired net diff 1× (NW t) | 3× (NW t) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GP-Heff (champion)** | **+0.886 ± 0.073** | +0.424 | 0.103 | — | — | — | — |
+| Latent-Costate-GPR (latent state, GP-alpha reward) | +0.844 ± 0.116 | +0.481 | 0.110 | −0.042 | 1/5 | −0.80%/yr (−0.79) | +0.38%/yr (+0.36) |
+| Latent-Costate (latent state, ridge 1-day reward) | +0.417 ± 0.227 | −0.049 | 0.106 | −0.469 | 0/5 | −6.13%/yr (−2.72) | −4.62%/yr (−2.05) |
+
+GP stays. The ridge reward on the frozen latent beat GP alpha's IC only in 2023 (+0.018 vs +0.004), the one year its controller beat GP.
+Open question: does training the encoder on the decision objective (Stage L3) beat a frozen latent?
+
+## Decision layer: full daily costate (Stage L2) vs GP (2026-12-16)
+
+Protocol: frozen `ntp_mtp_v13b_pw80_intra` (`--eval-only`, `--frontier-latent`), dev 2022–2025, 5 seeds, M = 94, `eval_truth`.
+Multi-horizon IV-consistent reward, impact-exact continuation, cap-aware. Details: [latent_costate.md](latent_costate.md) (Stage L2). Job 43410.
+
+| gamma = 20 | ExSh 1× | 3× | TO/d | dExSh vs GP | seed wins | paired net diff 1× (NW t) | 3× (NW t) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **GP-Heff (champion)** | **+0.886 ± 0.073** | +0.424 | 0.103 | — | — | — | — |
+| GPR-Costate-IX (GP-alpha reward, impact-exact) | +0.850 ± 0.197 | +0.420 | 0.134 | −0.036 | 2/5 | −0.86%/yr (−0.87) | −0.29%/yr (−0.29) |
+| MH-Costate (multi-horizon reward) | +0.140 ± 0.342 | −0.221 | 0.025 | −0.747 | 0/5 | −8.20%/yr (−2.58) | −4.61%/yr (−1.46) |
+
+GP stays. At gamma 40, GPR-Costate-IX is level with GP (+0.012, 3/5 wins, 3× +1.18%/yr, t +1.44), the third reading of this 3× pattern, still under t = 2.
+The multi-horizon reward's eval IC (+0.0086) did not beat GP alpha's (+0.0106) in 3 of 4 years, and its controller held a tiny book (gross 0.35).
+The per-stock costate's own targets explain little of the coupled solver's trades (coupling share 0.85–2.1, predicted 0.6).
+Stage L3 (jobs 43411–43412, seed 202): adding the factor-residual path loss to L2 at weight 1.0 dropped GP-Heff from +0.936 (control) to −0.060 at gamma 20, through memorization (train IC doubled, 2022–2023 eval IC negative). The control reproduces the champion.
+Stage L3b (job 43417, seed 202, weight 0.03): the backbone is intact (GP-Heff +0.917 vs control +0.936), but the L3 reward's eval IC beat GP alpha in only 2 of 4 years. MH-Costate on it: −0.344 vs GP (t −1.56). The encoder-for-reward line is closed.
+Stage L4 (job 43421, 5 seeds): the coupled costate from the solver's KKT multipliers (fictitious-play policy iteration, converged to residual 0.05–0.24 c) lost at every gamma. At gamma 20: −0.386 ExSh vs GP, 0/5 seed wins, paired −6.21%/yr at 1× (t −2.98). Its book is near-frozen (gross 0.75, TO/d 0.016). The rerun GP-Heff gives +0.888 ± 0.074 (3× +0.426), DSR 0.24–0.36 at M = 122. The decision-layer line is closed; GP-Heff remains the champion.
+Open question: does the L1 representation, e.g. the full 128-d latent at 15:25 instead of 8 head scalars, add daily forecast accuracy?
+
+## L1 objective for the `ntp_mtp` champion: span-JEPA vs NTP (2026-12-15)
+
+Protocol: the champion recipe `ntp_mtp_v13b_pw80_intra` retrained, varying only `--l1-objective`.
+Dev walk-forward 2022–2025, seeds 202/101/303/404/505, M = 60, `eval_truth` `Full5m 5mRisk`.
+Details, predictions, commands and the single-seed stage are in
+[span_jepa_bar5m.md](span_jepa_bar5m.md). Runs are in `training/ntp_mtp_runs/sj_{ntp,span,both}_5s_<yr>/`.
+
+| L1 objective | ExSh 1× | 2× | MaxDD (avg) | TO/d | mean L2 CS-IC (5/20/60/120d) | paired net diff vs ntp (NW t) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`ntp` (champion; retrain reproduces +0.886)** | **+0.884 ± 0.070** | +0.654 | −7.94% | 0.104 | +0.0429 | — |
+| `both` (NTP + 0.25 × span-JEPA) | +0.891 ± 0.063 | +0.659 | −8.04% | 0.106 | +0.0426 | +0.12%/yr (+0.60) |
+| `span-jepa` (trunk), probe heads | +0.709 ± 0.175 | +0.486 | −7.79% | 0.103 | +0.0448 | −1.78%/yr (−1.77) |
+
+NTP stays. `span-jepa` loses on 5/5 seeds and gives up about half of NTP's held-out L1 NLL gain.
+`both` is indistinguishable from NTP (2/5 seed wins). Open question: L2 reads only NTP-head scalars,
+so test span-JEPA through a learned latent interface before calling it dead.
 
 ## Current standings
 

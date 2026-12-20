@@ -140,6 +140,111 @@ int fk_loss_geometry_backward(const void *head, const void *targets,
                               int64_t target_bar_stride, float cap, float ln2,
                               float inverse_ln2, int rounding, int decoupled, void *stream);
 
+// =========================================================================
+// Fused Costate Bellman Target & MLP TD Training Kernels (CUDA + ROCm)
+// =========================================================================
+
+// Computes exact impact-aware Bellman targets `(y_psi, y_hold)` for `batch` stock-days
+// across `grid` weight points (`grid <= 256`), keeping each row's `psi1`/`hold1` in
+// shared memory and running the 24-step bisection for `impact_exact_marginal` in registers.
+// When `normalize_psi != 0`, outputs `y_psi / (sigma * psi_unit)` directly.
+int fk_costate_bellman_target(const float *psi1, const float *hold1,
+                              const float *drift, const uint8_t *next_ok,
+                              const float *c1, const float *c32,
+                              const float *reward, const float *kappa,
+                              const float *borrow, const float *sigma,
+                              float *y_psi_out, float *y_hold_out,
+                              int64_t batch, int grid, float w_max,
+                              float psi_unit, float w_cap, int normalize_psi,
+                              void *stream);
+
+// Gathers a minibatch of `(x_norm, y_psi_norm, y_hold)` using `idx_all[*d_step_local * batch ..]`,
+// and resets `*loss_out = 0.0f` for the upcoming step.
+int fk_gather_costate_batch(const float *x_norm, const float *y_psi_norm,
+                            const float *y_hold, const int64_t *idx_all,
+                            const int32_t *d_step_local,
+                            float *x_b, float *y_psi_b, float *y_hold_b,
+                            float *loss_out,
+                            int64_t batch, int64_t n_feat, int64_t grid,
+                            void *stream);
+
+// Exact GELU (`gelu("none")`) forward & backward over `count` fp32 elements.
+int fk_gelu_fwd_fp32(const float *x, float *y, int64_t count, void *stream);
+int fk_gelu_bwd_fp32(const float *x, const float *dy, float *dx, int64_t count, void *stream);
+
+// Fused CostateNet head (`softplus`, `cumsum`, `rel`, `hold`) + MSE loss + exact analytical
+// backward `d_out [batch, 2 * grid]` in one kernel launch (shared-memory prefix sums).
+int fk_costate_head_loss_bwd(const float *out, const float *y_psi_norm,
+                             const float *y_hold, float *d_out,
+                             float *loss_out, int64_t batch, int grid,
+                             void *stream);
+
+// Column sum `out[c] = sum_{b=0..batch-1} mat[b * cols + c]` for bias gradients.
+int fk_bias_colsum_fp32(const float *mat, float *out, int64_t batch, int64_t cols,
+                        void *stream);
+
+// Single-launch multi-tensor decoupled AdamW update for CostateNet's 6 parameter tensors
+// (W0, b0, W1, b1, W2, b2). Reads 1-based step from `*d_adam_step`.
+int fk_adamw_multi6_fp32(float *p0, const float *g0, float *m0, float *v0, int64_t n0,
+                         float *p1, const float *g1, float *m1, float *v1, int64_t n1,
+                         float *p2, const float *g2, float *m2, float *v2, int64_t n2,
+                         float *p3, const float *g3, float *m3, float *v3, int64_t n3,
+                         float *p4, const float *g4, float *m4, float *v4, int64_t n4,
+                         float *p5, const float *g5, float *m5, float *v5, int64_t n5,
+                         const int32_t *d_adam_step,
+                         float lr, float beta1, float beta2, float eps, float wd,
+                         void *stream);
+
+// Increments both device step counters by 1 (1-thread kernel, race-free inside CUDA Graph).
+int fk_inc_counters(int32_t *d_step_local, int32_t *d_adam_step, void *stream);
+
+// Gathers `n_rows` feature rows (`dst[r, c] = src[idx[r], c]`) and optionally resets `*loss_out = 0`.
+int fk_gather_rows_fp32(const float *src, const int64_t *idx, float *dst,
+                        float *loss_out, int64_t n_rows, int64_t n_cols,
+                        void *stream);
+
+// Fused target-network monotonic head + shadow-flow subtraction + exact impact-aware Bellman
+// target for a round's `n_rows = steps_per_round * batch` sampled indices.
+int fk_costate_head_bellman_round(
+    const float *tgt_out, const int64_t *idx_flat,
+    const float *sigma_next, const float *shadow_long, const float *shadow_short,
+    const float *drift, const uint8_t *next_ok, const float *c1, const float *c32,
+    const float *reward, const float *kappa, const float *borrow,
+    const float *sigma_cur, const float *w_cap_arr,
+    float *y_psi_out, float *y_hold_out,
+    int64_t n_rows, int grid, float w_max, float psi_unit, void *stream);
+
+// Residual continuation head (`out [batch, grid]` -> monotone C_tilde, no D head) + MSE loss + bwd.
+int fk_res_costate_head_loss_bwd(const float *out, const float *y_cont_norm,
+                                 float *d_out, float *loss_out,
+                                 int64_t batch, int grid, void *stream);
+
+// Residual continuation Bellman target: reconstructs tomorrow's exact analytical
+// `psi_nxt(u) = r_nxt - kap_nxt * u + bor_nxt * 1[u<0] + scale_nxt * C_tilde_nxt(u)`
+// and computes `y_cont_norm = g * V'_nxt(g * w) / scale_cur`.
+int fk_res_costate_head_bellman_round(
+    const float *tgt_out, const int64_t *idx_flat,
+    const float *r_nxt, const float *kap_nxt, const float *bor_nxt,
+    const float *scale_nxt, const float *drift, const uint8_t *next_ok,
+    const float *c1_nxt, const float *c32_nxt, const float *scale_cur,
+    const float *w_cap_arr, float *y_cont_out,
+    int64_t n_rows, int grid, float w_max, void *stream);
+
+// Exact Optimal-Stopping Costate Policy Iteration (OS-CPI) backward path-integration kernel.
+// Given frozen target policy smooth costate `bar_psi_cont [T, N, G]` (where full costate is
+// `bar_psi_cont(u) + bor * 1[u<0]`), computes exact realized optimal-stopping targets across
+// ALL `(t, j, k)` in parallel (1 block per stock `j`, `G` threads per block, O(T) shared-mem scan):
+//   y_ret_out[t,j,k]   = sum_{s=t}^{tau-1} beta^{s-t} G_{t->s} ret_res[s,j]
+//   y_kcont_out[t,j,k] = beta * g_t * (if hold: imm_cost_{t+1}(g_t w) + y_kcont_{t+1}(g_t w)
+//                                      else: exact impact_exact_marginal at tau = t+1)
+//   d_hold_out[t,j,k]  = 1 + (if hold: beta * d_hold_{t+1}(g_t w) else 0)
+int fk_os_costate_targets(
+    const float *bar_psi_cont, const float *ret_res, const float *kap,
+    const float *bor, const float *drift, const float *c1, const float *c32,
+    const uint8_t *elig, float *y_ret_out, float *y_kcont_out, float *d_hold_out,
+    int64_t t_days, int64_t n_stocks, int grid, float w_max, float w_cap,
+    float beta, void *stream);
+
 #ifdef __cplusplus
 }
 #endif

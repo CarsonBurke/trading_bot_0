@@ -1262,6 +1262,20 @@ impl PitDailyCorpus {
     }
 }
 
+/// Mean of `x` and its Newey-West standard error (Bartlett weights up to `max_lag`).
+pub fn newey_west_mean(x: &[f64], max_lag: usize) -> (f64, f64) {
+    let n = x.len();
+    if n < 2 {
+        return (x.first().copied().unwrap_or(0.0), 0.0);
+    }
+    let nf = n as f64;
+    let m = x.iter().sum::<f64>() / nf;
+    let gamma = |lag: usize| (lag..n).map(|i| (x[i] - m) * (x[i - lag] - m)).sum::<f64>() / nf;
+    let q = max_lag.min(n / 4);
+    let lrv = gamma(0) + 2.0 * (1..=q).map(|l| (1.0 - l as f64 / (q + 1) as f64) * gamma(l)).sum::<f64>();
+    (m, (lrv.max(0.0) / nf).sqrt())
+}
+
 /// Exact audited daily portfolio record.
 #[derive(Clone, Debug)]
 pub struct TruthDayLog {
@@ -1452,6 +1466,40 @@ pub fn summarize_truth(logs: &[TruthDayLog], n_trials: usize) -> TruthSummary {
 /// Given a callback `policy(di, day_idx, &w_pre, w_spy_pre) -> (w_new, w_spy_new)`,
 /// executes exact overnight price drift, explicit distressed delisting losses, exact unclipped simple returns,
 /// exact IBKR spread/commission/impact/borrow, and exact cash-sweep / margin-loan financing!
+/// ADV-tiered annual borrow fee in basis points.
+#[inline]
+pub fn borrow_bps(daily_adv: f64) -> f64 {
+    if daily_adv >= 200e6 {
+        50.0
+    } else if daily_adv >= 30e6 {
+        150.0
+    } else {
+        350.0
+    }
+}
+
+/// Half-spread plus commission, as a fraction of book, for trading `dw` of book in one name:
+/// ADV-tiered half-spread (times `spread_mult`) and 0.75bp commission with a minimum ticket.
+#[inline]
+pub fn spread_comm_cost(dw: f64, daily_adv: f64, min_tkt_frac: f64, spread_mult: f64) -> f64 {
+    let sp = base_half_spread(daily_adv.max(1e6)) * spread_mult * dw;
+    let comm = if dw >= 1e-4 { (0.75e-4 * dw).max(min_tkt_frac) } else { 0.75e-4 * dw };
+    sp + comm
+}
+
+/// Coefficient `k` of the 3/2-power impact cost `k |dw|^1.5` (fraction of book).
+#[inline]
+pub fn impact_coef(daily_adv: f64, sigma_1d: f64, book_notional: f64) -> f64 {
+    let d_adv = daily_adv.max(1e6);
+    0.12 * sigma_1d.clamp(0.005, 0.15) * (book_notional / (d_adv / 12.0).max(5e5)).sqrt()
+}
+
+/// Total cost of one daily fill: [`spread_comm_cost`] plus 3/2-power impact.
+#[inline]
+pub fn trade_cost(dw: f64, daily_adv: f64, sigma_1d: f64, book_notional: f64, min_tkt_frac: f64) -> f64 {
+    spread_comm_cost(dw, daily_adv, min_tkt_frac, 1.0) + impact_coef(daily_adv, sigma_1d, book_notional) * dw.powf(1.5)
+}
+
 pub fn run_truth_backtest<F>(
     corpus: &PitDailyCorpus,
     days: &[usize],
@@ -1488,15 +1536,11 @@ where
             let d_adv = f64::from(corpus.daily_adv[base + j]).max(1e6);
             if dw > 1e-12 {
                 to_d += dw;
-                let sp = base_half_spread(d_adv) * dw;
-                let comm = if dw >= 1e-4 { (0.75e-4 * dw).max(min_tkt_frac) } else { 0.75e-4 * dw };
-                let sig = f64::from(corpus.sigma_1d[base + j]).clamp(0.005, 0.15);
-                let imp = 0.12 * sig * (book_notional / (d_adv / 12.0).max(5e5)).sqrt() * dw.powf(1.5);
-                tr_c += sp + comm + imp;
+                let sig = f64::from(corpus.sigma_1d[base + j]);
+                tr_c += trade_cost(dw, d_adv, sig, book_notional, min_tkt_frac);
             }
             if w_new[j] < 0.0 {
-                let b_bps = if d_adv >= 200e6 { 50.0 } else if d_adv >= 30e6 { 150.0 } else { 350.0 };
-                bor_c += (-w_new[j]) * (b_bps * 1e-4) / 252.0;
+                bor_c += (-w_new[j]) * (borrow_bps(d_adv) * 1e-4) / 252.0;
                 sg_d += -w_new[j];
             } else if w_new[j] > 0.0 {
                 lg_d += w_new[j];
@@ -1603,7 +1647,7 @@ pub fn solve_exact_cost_qp(
         let s = f64::from(sig_1d[j]).clamp(0.005, 0.15);
         c1[j] = base_half_spread(a) + 0.75e-4;
         c32[j] = 0.12 * s * (book_notional / (a / 12.0).max(5e5)).sqrt();
-        let b_bps = if a >= 200e6 { 50.0 } else if a >= 30e6 { 150.0 } else { 350.0 };
+        let b_bps = borrow_bps(a);
         bor[j] = h_days * (b_bps * 1e-4) / 252.0;
         q[j] = (gamma * h_days * s * s).max(1e-5);
     }
@@ -1869,9 +1913,49 @@ impl PitDailyCorpus {
     }
 }
 
-/// Exact SPD Cholesky linear solve `A x = b` for tiny dual Hessian (`m <= 16`).
-fn solve_spd_tiny(a: &[f64], b: &[f64], m: usize) -> Vec<f64> {
-    let mut l = vec![0.0f64; m * m];
+/// Exact SPD Cholesky linear solve `A x = b` for tiny dual Hessian (`m <= 16`) into caller buffer.
+#[inline]
+fn solve_spd_tiny_into(a: &[f64], b: &[f64], m: usize, x: &mut [f64]) {
+    if m == 1 {
+        x[0] = b[0] / a[0].max(1e-12);
+        return;
+    }
+    if m == 2 {
+        let a00 = a[0].max(1e-12);
+        let a01 = a[1];
+        let a11 = a[3].max(1e-12);
+        let det = (a00 * a11 - a01 * a01).max(1e-18);
+        x[0] = (a11 * b[0] - a01 * b[1]) / det;
+        x[1] = (a00 * b[1] - a01 * b[0]) / det;
+        return;
+    }
+    if m == 3 {
+        // Unrolled 3x3 Cholesky on stack (fast path for joint (Dollar, Beta, lam_g) Newton!).
+        let l00 = a[0].max(1e-12).sqrt();
+        let l10 = a[3] / l00;
+        let l11 = (a[4] - l10 * l10).max(1e-12).sqrt();
+        let l20 = a[6] / l00;
+        let l21 = (a[7] - l20 * l10) / l11;
+        let l22 = (a[8] - l20 * l20 - l21 * l21).max(1e-12).sqrt();
+        let y0 = b[0] / l00;
+        let y1 = (b[1] - l10 * y0) / l11;
+        let y2 = (b[2] - l20 * y0 - l21 * y1) / l22;
+        x[2] = y2 / l22;
+        x[1] = (y1 - l21 * x[2]) / l11;
+        x[0] = (y0 - l10 * x[1] - l20 * x[2]) / l00;
+        return;
+    }
+    let mut l_stack = [0.0f64; 18 * 18];
+    let mut y_stack = [0.0f64; 18];
+    let mut l_heap = Vec::new();
+    let mut y_heap = Vec::new();
+    let (l, y): (&mut [f64], &mut [f64]) = if m <= 18 {
+        (&mut l_stack[..m * m], &mut y_stack[..m])
+    } else {
+        l_heap.resize(m * m, 0.0);
+        y_heap.resize(m, 0.0);
+        (&mut l_heap, &mut y_heap)
+    };
     for i in 0..m {
         for j in 0..=i {
             let mut sum = a[i * m + j];
@@ -1885,19 +1969,80 @@ fn solve_spd_tiny(a: &[f64], b: &[f64], m: usize) -> Vec<f64> {
             }
         }
     }
-    let mut y = vec![0.0f64; m];
     for i in 0..m {
         let mut sum = b[i];
-        for k in 0..i { sum -= l[i * m + k] * y[k]; }
+        for k in 0..i {
+            sum -= l[i * m + k] * y[k];
+        }
         y[i] = sum / l[i * m + i];
     }
-    let mut x = vec![0.0f64; m];
     for i in (0..m).rev() {
         let mut sum = y[i];
-        for k in (i + 1)..m { sum -= l[k * m + i] * x[k]; }
+        for k in (i + 1)..m {
+            sum -= l[k * m + i] * x[k];
+        }
         x[i] = sum / l[i * m + i];
     }
-    x
+}
+
+/// 1D proximal operator `argmin_dw { 0.5*(dw - u)^2 + l1*|dw| + (2/3)*a32*|dw|^1.5 }`
+/// returning `(dw, d(dw)/du)`. When `|u| <= l1`, `dw = 0` and derivative is `0`.
+#[inline(always)]
+fn prox_and_deriv(u: f64, l1: f64, a32: f64, a32_sq: f64) -> (f64, f64) {
+    let au = u.abs();
+    if au <= l1 {
+        return (0.0, 0.0);
+    }
+    let s = au - l1;
+    if a32 > 1e-14 {
+        let disc = (a32_sq + 4.0 * s).sqrt();
+        let y = 0.5 * (disc - a32);
+        let mag = y * y;
+        let deriv = (2.0 * y) / disc;
+        (if u >= 0.0 { mag } else { -mag }, deriv)
+    } else {
+        (if u >= 0.0 { s } else { -s }, 1.0)
+    }
+}
+
+/// Single-stock exact primal response `(w_j, -dw_j/d(f_nu))` given `f_nu` and `lam_g >= 0`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn stock_primal_and_slope(
+    mu_q: f64,
+    bor_q: f64,
+    inv_q: f64,
+    l1: f64,
+    a32: f64,
+    a32_sq: f64,
+    wp: f64,
+    f_nu: f64,
+    lam_g: f64,
+    max_w: f64,
+) -> (f64, f64) {
+    let f_nu_q = f_nu * inv_q;
+    let lam_q = lam_g * inv_q;
+    // Long branch first (since u_pos <= u_neg, w_pos > 0 immediately decides the stock!).
+    let u_pos = mu_q - lam_q - f_nu_q - wp;
+    let (dw_p, dp) = prox_and_deriv(u_pos, l1, a32, a32_sq);
+    let w_p_raw = wp + dw_p;
+    if w_p_raw > 0.0 {
+        if w_p_raw >= max_w {
+            return (max_w, 0.0);
+        }
+        return (w_p_raw, inv_q * dp);
+    }
+    // Otherwise check short branch.
+    let u_neg = mu_q + bor_q + lam_q - f_nu_q - wp;
+    let (dw_n, dn) = prox_and_deriv(u_neg, l1, a32, a32_sq);
+    let w_n_raw = wp + dw_n;
+    if w_n_raw < 0.0 {
+        if w_n_raw <= -max_w {
+            return (-max_w, 0.0);
+        }
+        return (w_n_raw, inv_q * dn);
+    }
+    (0.0, 0.0)
 }
 
 /// Exact Soft Low-Rank Factor-Covariance Cost-Aware KKT Portfolio Solver (Cholesky-Newton Dual):
@@ -1915,143 +2060,1054 @@ pub fn solve_exact_soft_factor_cost_qp(
     c1: &[f32],
     c32: &[f32],
     elig: &[bool],
+    f_day: &[f32],
+    m_hard: usize,
+    soft_alpha: &[f64],
+    w_pre: &[f64],
+    max_w: f64,
+    max_gross: f64,
+) -> Vec<f64> {
+    solve_exact_soft_factor_cost_qp_duals(mu, q, bor_eff, c1, c32, elig, f_day, m_hard, soft_alpha, w_pre, max_w, max_gross).w
+}
+
+/// Solution of [`solve_exact_soft_factor_cost_qp`] with its multipliers.
+pub struct SoftQpSolution {
+    pub w: Vec<f64>,
+    /// Factor multipliers `nu` (hard constraints, then soft factors with `nu_c = alpha_c F_c' w`).
+    pub nu: Vec<f64>,
+    /// Gross-leverage multiplier (0 when the gross cap is slack).
+    pub lam_g: f64,
+}
+
+impl SoftQpSolution {
+    /// Stock `j`'s coupling flow `F_j' nu`. With `lam_g sign(w_j)` it is everything the solver adds to
+    /// stock `j`'s own objective gradient: `mu_j - q_j w_j - (F_j' nu + lam_g sign w_j)` is the
+    /// marginal trade cost at the solution (inside `±c1` for a stock that does not trade).
+    pub fn factor_flow(&self, f_day: &[f32], j: usize) -> f64 {
+        let m = self.nu.len();
+        f_day[j * m..(j + 1) * m].iter().zip(&self.nu).map(|(f, v)| f64::from(*f) * v).sum()
+    }
+}
+
+/// [`solve_exact_soft_factor_cost_qp`], also returning the multipliers.
+///
+/// Uses compacted eligible stocks + exact active-set semismooth Newton (and joint `(nu, lam_g)`
+/// Newton when the gross cap binds) with warm-started bracketed fallback, achieving exact KKT
+/// stationarity without post-hoc rescaling.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_exact_soft_factor_cost_qp_duals(
+    mu: &[f64],
+    q: &[f64],
+    bor_eff: &[f64],
+    c1: &[f32],
+    c32: &[f32],
+    elig: &[bool],
     f_day: &[f32],       // [N * m_tot]
     m_hard: usize,       // hard constraints (e.g. 2: Dollar + Beta_15m)
     soft_alpha: &[f64],  // [k_soft] exact Markowitz quadratic factor penalties `gamma * H_eff * eig_var[k]`
     w_pre: &[f64],
     max_w: f64,
     max_gross: f64,
-) -> Vec<f64> {
+) -> SoftQpSolution {
     let n = mu.len();
     let k_soft = soft_alpha.len();
     let m_tot = m_hard + k_soft;
     let mut w = vec![0.0f64; n];
+    let mut nu_full = vec![0.0f64; m_tot];
 
-    // Inverse penalty vector: `inv_p[c] = 0.0` for hard constraints, `1.0 / soft_alpha[k]` for soft factors
-    let mut inv_p = vec![0.0f64; m_tot];
-    let mut active_c = vec![true; m_tot];
+    // Active constraints: all hard constraints plus soft factors with `soft_alpha > 1e-9`.
+    let mut active_cols: Vec<usize> = Vec::with_capacity(m_tot);
+    let mut inv_p_a: Vec<f64> = Vec::with_capacity(m_tot);
+    for c in 0..m_hard {
+        active_cols.push(c);
+        inv_p_a.push(0.0);
+    }
     for k in 0..k_soft {
         if soft_alpha[k] > 1e-9 {
-            inv_p[m_hard + k] = 1.0 / soft_alpha[k];
-        } else {
-            active_c[m_hard + k] = false;
+            active_cols.push(m_hard + k);
+            inv_p_a.push(1.0 / soft_alpha[k]);
         }
     }
+    let ma = active_cols.len();
+    if ma == 0 {
+        return SoftQpSolution { w, nu: nu_full, lam_g: 0.0 };
+    }
 
-    // Exact full SPD dual Hessian upper bound: H_{ab} = sum_{j in elig} F_{j,a} F_{j,b} / q_j + diag(inv_p)
-    let mut hess = vec![0.0f64; m_tot * m_tot];
+    // Compact eligible stocks once into dense contiguous SoA arrays (eliminates ~66% ineligible
+    // iterations and hundreds of repeated divisions per stock).
+    let mut idx_e: Vec<usize> = Vec::with_capacity(n / 2 + 16);
     for j in 0..n {
-        if !elig[j] { continue; }
+        if elig[j] {
+            idx_e.push(j);
+        }
+    }
+    let ne = idx_e.len();
+    if ne == 0 {
+        return SoftQpSolution { w, nu: nu_full, lam_g: 0.0 };
+    }
+
+    let mut inv_q_e = Vec::with_capacity(ne);
+    let mut mu_q_e = Vec::with_capacity(ne);
+    let mut bor_q_e = Vec::with_capacity(ne);
+    let mut l1_e = Vec::with_capacity(ne);
+    let mut a32_e = Vec::with_capacity(ne);
+    let mut a32_sq_e = Vec::with_capacity(ne);
+    let mut wp_e = Vec::with_capacity(ne);
+    let mut f_e = Vec::with_capacity(ne * ma);
+    let mut h_upper = vec![0.0f64; ma * ma];
+    let mut sum_inv_q = 0.0f64;
+    let mut max_abs_mu = 0.0f64;
+
+    for &j in &idx_e {
         let inv_q = 1.0 / q[j].max(1e-5);
+        sum_inv_q += inv_q;
+        max_abs_mu = max_abs_mu.max(mu[j].abs());
+        inv_q_e.push(inv_q);
+        mu_q_e.push(mu[j] * inv_q);
+        bor_q_e.push(bor_eff[j] * inv_q);
+        l1_e.push(f64::from(c1[j]) * inv_q);
+        let a32 = 1.5 * f64::from(c32[j]) * inv_q;
+        a32_e.push(a32);
+        a32_sq_e.push(a32 * a32);
+        wp_e.push(w_pre[j]);
+
         let fj = &f_day[j * m_tot..(j + 1) * m_tot];
-        for a in 0..m_tot {
-            if !active_c[a] { continue; }
-            let fa = f64::from(fj[a]) * inv_q;
-            if fa == 0.0 { continue; }
-            for b in a..m_tot {
-                if !active_c[b] { continue; }
-                hess[a * m_tot + b] += fa * f64::from(fj[b]);
+        let row_start = f_e.len();
+        for &col in &active_cols {
+            f_e.push(f64::from(fj[col]));
+        }
+        let fr = &f_e[row_start..row_start + ma];
+        for a in 0..ma {
+            let fa = fr[a] * inv_q;
+            if fa == 0.0 {
+                continue;
+            }
+            for b in a..ma {
+                h_upper[a * ma + b] += fa * fr[b];
             }
         }
     }
-    for a in 0..m_tot {
+    for a in 0..ma {
         for b in 0..a {
-            hess[a * m_tot + b] = hess[b * m_tot + a];
+            h_upper[a * ma + b] = h_upper[b * ma + a];
         }
-        hess[a * m_tot + a] += inv_p[a] + if active_c[a] { 1e-9 } else { 1.0 };
+        h_upper[a * ma + a] += inv_p_a[a] + 1e-9;
     }
 
-    let solve_for_lam_g = |lam_g: f64, w_out: &mut [f64]| -> f64 {
-        let mut nu = vec![0.0f64; m_tot];
-        let mut best_nu = vec![0.0f64; m_tot];
-        let mut best_r = f64::INFINITY;
-        let mut res = vec![0.0f64; m_tot];
+    let mut w_e = vec![0.0f64; ne];
 
-        let eval_primal = |nu_cur: &[f64], w_buf: &mut [f64], res_out: &mut [f64]| {
-            res_out.fill(0.0);
-            for j in 0..n {
-                if !elig[j] {
-                    w_buf[j] = 0.0;
-                    continue;
-                }
-                let fj = &f_day[j * m_tot..(j + 1) * m_tot];
-                let mut f_nu = 0.0;
-                for c in 0..m_tot {
-                    if active_c[c] {
-                        f_nu += f64::from(fj[c]) * nu_cur[c];
-                    }
-                }
-                let qj = q[j].max(1e-5);
-                let l1 = f64::from(c1[j]) / qj;
-                let l32 = f64::from(c32[j]) / qj;
-                let wp = w_pre[j];
-                let u_pos = (mu[j] - lam_g - f_nu) / qj - wp;
-                let u_neg = (mu[j] + bor_eff[j] + lam_g - f_nu) / qj - wp;
-                let w_pos = (wp + prox_l1_power32(u_pos, l1, l32)).clamp(-max_w, max_w);
-                let w_neg = (wp + prox_l1_power32(u_neg, l1, l32)).clamp(-max_w, max_w);
-                let wj = if w_pos > 0.0 {
-                    w_pos
-                } else if w_neg < 0.0 {
-                    w_neg
-                } else {
-                    0.0
-                };
-                w_buf[j] = wj;
-                if wj != 0.0 {
-                    for c in 0..m_tot {
-                        if active_c[c] {
-                            res_out[c] += f64::from(fj[c]) * wj;
+    // Evaluate primal weights, residual `res = F^T w - inv_p * nu`, gross `sum |w|`, and optionally
+    // the exact active-set Clarke Jacobian `(J, s, t)` where:
+    //   J_{ab} = sum_k d_k F_{k,a} F_{k,b} + inv_p[a] delta_{ab}
+    //   s_a    = sum_k d_k sign(w_k) F_{k,a}
+    //   t      = sum_k d_k
+    let eval_system = |nu_a: &[f64],
+                       lam_g: f64,
+                       need_jac: bool,
+                       w_buf: &mut [f64],
+                       res_out: &mut [f64],
+                       jac_out: &mut [f64],
+                       s_out: &mut [f64]|
+     -> (f64, f64) {
+        res_out.fill(0.0);
+        if need_jac {
+            jac_out.fill(0.0);
+            s_out.fill(0.0);
+        }
+        let mut gross = 0.0f64;
+        let mut t_diag = 0.0f64;
+
+        if ma == 2 {
+            // Fast path for exact Dollar + Beta_15m neutrality (`m_hard = 2, k_soft = 0`): zero
+            // inner loops, register-resident F_k and 2x2 Jacobian accumulation.
+            let (nu0, nu1) = (nu_a[0], nu_a[1]);
+            let (mut r0, mut r1) = (0.0f64, 0.0f64);
+            let (mut j00, mut j01, mut j11) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut s0, mut s1) = (0.0f64, 0.0f64);
+            for k in 0..ne {
+                let f0 = f_e[k * 2];
+                let f1 = f_e[k * 2 + 1];
+                let f_nu = f0 * nu0 + f1 * nu1;
+                let (wk, dk) = stock_primal_and_slope(
+                    mu_q_e[k], bor_q_e[k], inv_q_e[k], l1_e[k], a32_e[k], a32_sq_e[k], wp_e[k],
+                    f_nu, lam_g, max_w,
+                );
+                w_buf[k] = wk;
+                if wk != 0.0 {
+                    gross += wk.abs();
+                    r0 += f0 * wk;
+                    r1 += f1 * wk;
+                    if need_jac && dk > 0.0 {
+                        let d_f0 = dk * f0;
+                        let d_f1 = dk * f1;
+                        j00 += d_f0 * f0;
+                        j01 += d_f0 * f1;
+                        j11 += d_f1 * f1;
+                        t_diag += dk;
+                        if wk > 0.0 {
+                            s0 += d_f0;
+                            s1 += d_f1;
+                        } else {
+                            s0 -= d_f0;
+                            s1 -= d_f1;
                         }
                     }
                 }
             }
-            for c in m_hard..m_tot {
-                if active_c[c] {
-                    res_out[c] -= inv_p[c] * nu_cur[c];
-                }
+            res_out[0] = r0 - inv_p_a[0] * nu0;
+            res_out[1] = r1 - inv_p_a[1] * nu1;
+            if need_jac {
+                jac_out[0] = j00 + inv_p_a[0];
+                jac_out[1] = j01;
+                jac_out[2] = j01;
+                jac_out[3] = j11 + inv_p_a[1];
+                s_out[0] = s0;
+                s_out[1] = s1;
             }
-        };
+            return (gross, t_diag);
+        }
 
-        for _ in 0..32 {
-            eval_primal(&nu, w_out, &mut res);
-            let r_norm = res.iter().map(|x| x * x).sum::<f64>().sqrt();
-            if r_norm < best_r {
-                best_r = r_norm;
-                best_nu.copy_from_slice(&nu);
+        for k in 0..ne {
+            let fr = &f_e[k * ma..(k + 1) * ma];
+            let mut f_nu = 0.0;
+            for a in 0..ma {
+                f_nu += fr[a] * nu_a[a];
             }
-            if r_norm < 1e-7 {
-                break;
-            }
-            let step = solve_spd_tiny(&hess, &res, m_tot);
-            for c in 0..m_tot {
-                if active_c[c] {
-                    nu[c] += 0.85 * step[c];
+            let (wk, dk) = stock_primal_and_slope(
+                mu_q_e[k], bor_q_e[k], inv_q_e[k], l1_e[k], a32_e[k], a32_sq_e[k], wp_e[k],
+                f_nu, lam_g, max_w,
+            );
+            w_buf[k] = wk;
+            if wk != 0.0 {
+                gross += wk.abs();
+                for a in 0..ma {
+                    res_out[a] += fr[a] * wk;
+                }
+                if need_jac && dk > 0.0 {
+                    t_diag += dk;
+                    let sg = if wk > 0.0 { dk } else { -dk };
+                    for a in 0..ma {
+                        let fa = fr[a];
+                        let d_fa = dk * fa;
+                        s_out[a] += sg * fa;
+                        for b in a..ma {
+                            jac_out[a * ma + b] += d_fa * fr[b];
+                        }
+                    }
                 }
             }
         }
-        eval_primal(&best_nu, w_out, &mut res);
-        w_out.iter().map(|x| x.abs()).sum::<f64>()
+        for a in 0..ma {
+            res_out[a] -= inv_p_a[a] * nu_a[a];
+        }
+        if need_jac {
+            for a in 0..ma {
+                for b in 0..a {
+                    jac_out[a * ma + b] = jac_out[b * ma + a];
+                }
+                jac_out[a * ma + a] += inv_p_a[a];
+            }
+        }
+        (gross, t_diag)
     };
 
-    let mut g0 = solve_for_lam_g(0.0, &mut w);
-    if g0 > max_gross + 1e-4 {
-        let mut lo = 0.0f64;
-        let mut hi = mu.iter().map(|x| x.abs()).fold(0.005f64, f64::max).max(0.01);
-        while solve_for_lam_g(hi, &mut w) > max_gross && hi < 2.0 {
-            hi *= 2.0;
+    // Solve `R_1(nu, lam_g) == 0` for fixed `lam_g`, warm-starting from `nu_a`.
+    let solve_nu_fixed_lam = |lam_g: f64, nu_a: &mut [f64], w_buf: &mut [f64]| -> (f64, f64) {
+        let mut res = vec![0.0f64; ma];
+        let mut res_try = vec![0.0f64; ma];
+        let mut jac = vec![0.0f64; ma * ma];
+        let mut s_tmp = vec![0.0f64; ma];
+        let mut step = vec![0.0f64; ma];
+        let mut nu_try = vec![0.0f64; ma];
+        let mut best_nu = nu_a.to_vec();
+        let mut best_r = f64::INFINITY;
+        let mut best_gross = 0.0f64;
+
+        let (mut gross, _) = eval_system(nu_a, lam_g, true, w_buf, &mut res, &mut jac, &mut s_tmp);
+        let mut r_norm = res.iter().map(|x| x * x).sum::<f64>().sqrt();
+        best_r = r_norm;
+        best_gross = gross;
+        best_nu.copy_from_slice(nu_a);
+
+        for _ in 0..24 {
+            if r_norm < 1e-9 {
+                break;
+            }
+            // Regularized active-set semismooth Newton Jacobian: J + reg * H_upper.
+            // Falls back smoothly to H_upper whenever the active set is sparse or rank-deficient.
+            for idx in 0..ma * ma {
+                jac[idx] += 1e-6 * h_upper[idx];
+            }
+            solve_spd_tiny_into(&jac, &res, ma, &mut step);
+
+            let mut accepted = false;
+            let mut alpha = 1.0f64;
+            for _ in 0..4 {
+                for a in 0..ma {
+                    nu_try[a] = nu_a[a] + alpha * step[a];
+                }
+                let (g_try, _) =
+                    eval_system(&nu_try, lam_g, false, w_buf, &mut res_try, &mut jac, &mut s_tmp);
+                let r_try = res_try.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if r_try < r_norm * (1.0 - 1e-4 * alpha) || r_try < 1e-9 {
+                    nu_a.copy_from_slice(&nu_try);
+                    r_norm = r_try;
+                    gross = g_try;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                // Safeguarded monotone dual-gradient step using exact upper-bound Hessian H_upper.
+                solve_spd_tiny_into(&h_upper, &res, ma, &mut step);
+                for a in 0..ma {
+                    nu_a[a] += 0.85 * step[a];
+                }
+                let (g_try, _) =
+                    eval_system(nu_a, lam_g, false, w_buf, &mut res_try, &mut jac, &mut s_tmp);
+                r_norm = res_try.iter().map(|x| x * x).sum::<f64>().sqrt();
+                gross = g_try;
+            }
+            if r_norm < best_r {
+                best_r = r_norm;
+                best_gross = gross;
+                best_nu.copy_from_slice(nu_a);
+            }
+            if r_norm < 1e-9 {
+                break;
+            }
+            let (g_j, _) = eval_system(nu_a, lam_g, true, w_buf, &mut res, &mut jac, &mut s_tmp);
+            r_norm = res.iter().map(|x| x * x).sum::<f64>().sqrt();
+            gross = g_j;
+            if r_norm < best_r {
+                best_r = r_norm;
+                best_gross = gross;
+                best_nu.copy_from_slice(nu_a);
+            }
         }
-        for _ in 0..10 {
-            let mid = 0.5 * (lo + hi);
-            g0 = solve_for_lam_g(mid, &mut w);
-            if g0 > max_gross { lo = mid; } else { hi = mid; }
+        nu_a.copy_from_slice(&best_nu);
+        let (g_fin, _) = eval_system(nu_a, lam_g, false, w_buf, &mut res, &mut jac, &mut s_tmp);
+        let r_fin = res.iter().map(|x| x * x).sum::<f64>().sqrt();
+        let _ = best_gross;
+        (g_fin, r_fin)
+    };
+
+    let mut nu_a = vec![0.0f64; ma];
+    let mut lam_g = 0.0f64;
+    let (mut g0, mut r0) = solve_nu_fixed_lam(0.0, &mut nu_a, &mut w_e);
+
+    if g0 > max_gross + 1e-7 {
+        // Joint (ma + 1) x (ma + 1) exact semismooth Newton on `(nu, lam_g)`!
+        // System: [[J, s], [s^T, t]] * [d_nu, d_lam] = [R_1, gross - max_gross].
+        let mp = ma + 1;
+        let mut res = vec![0.0f64; ma];
+        let mut res_try = vec![0.0f64; ma];
+        let mut jac = vec![0.0f64; ma * ma];
+        let mut s_vec = vec![0.0f64; ma];
+        let mut kkt_mat = vec![0.0f64; mp * mp];
+        let mut kkt_rhs = vec![0.0f64; mp];
+        let mut kkt_step = vec![0.0f64; mp];
+        let mut nu_try = vec![0.0f64; ma];
+        let mut lam_cur = 0.0f64;
+        let mut nu_cur = nu_a.clone();
+        let mut g_cur = g0;
+        let mut r_cur = r0;
+        let mut converged = false;
+
+        for _ in 0..20 {
+            let (g_val, t_val) =
+                eval_system(&nu_cur, lam_cur, true, &mut w_e, &mut res, &mut jac, &mut s_vec);
+            g_cur = g_val;
+            let r1_sq: f64 = res.iter().map(|x| x * x).sum();
+            r_cur = r1_sq.sqrt();
+            let r2 = g_cur - max_gross;
+            if r_cur < 1e-8 && r2.abs() < 1e-7 {
+                converged = true;
+                break;
+            }
+            let merit = r1_sq + r2 * r2;
+            kkt_mat.fill(0.0);
+            for a in 0..ma {
+                for b in 0..ma {
+                    kkt_mat[a * mp + b] = jac[a * ma + b] + 1e-6 * h_upper[a * ma + b];
+                }
+                kkt_mat[a * mp + ma] = s_vec[a];
+                kkt_mat[ma * mp + a] = s_vec[a];
+                kkt_rhs[a] = res[a];
+            }
+            kkt_mat[ma * mp + ma] = t_val + 1e-6 * sum_inv_q.max(1.0);
+            kkt_rhs[ma] = r2;
+            solve_spd_tiny_into(&kkt_mat, &kkt_rhs, mp, &mut kkt_step);
+
+            let mut alpha = 1.0f64;
+            let mut accepted = false;
+            for _ in 0..6 {
+                let lam_try = (lam_cur + alpha * kkt_step[ma]).max(0.0);
+                for a in 0..ma {
+                    nu_try[a] = nu_cur[a] + alpha * kkt_step[a];
+                }
+                let (g_try, _) =
+                    eval_system(&nu_try, lam_try, false, &mut w_e, &mut res_try, &mut jac, &mut s_vec);
+                let r1_try_sq: f64 = res_try.iter().map(|x| x * x).sum();
+                let r2_try = g_try - max_gross;
+                let merit_try = r1_try_sq + r2_try * r2_try;
+                if merit_try < merit * (1.0 - 1e-4 * alpha)
+                    || (r1_try_sq.sqrt() < 1e-8 && r2_try.abs() < 1e-7)
+                {
+                    nu_cur.copy_from_slice(&nu_try);
+                    lam_cur = lam_try;
+                    g_cur = g_try;
+                    r_cur = r1_try_sq.sqrt();
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
         }
-        g0 = solve_for_lam_g(hi, &mut w);
+
+        if converged && lam_cur >= 0.0 {
+            nu_a.copy_from_slice(&nu_cur);
+            lam_g = lam_cur;
+            g0 = g_cur;
+            r0 = r_cur;
+        } else {
+            // Guaranteed globally-convergent warm-started bracketed secant/bisection on `lam_g`.
+            // Preserves exact KKT stationarity without post-hoc rescaling!
+            let mut lo = 0.0f64;
+            let mut g_lo = g0;
+            let mut hi = if lam_cur > 1e-9 && g_cur <= max_gross {
+                lam_cur
+            } else {
+                max_abs_mu.max(0.01)
+            };
+            let mut nu_work = nu_a.clone();
+            let (mut g_hi, _) = solve_nu_fixed_lam(hi, &mut nu_work, &mut w_e);
+            while g_hi > max_gross && hi < 1e4 {
+                lo = hi;
+                g_lo = g_hi;
+                hi *= 2.0;
+                let (gh, _) = solve_nu_fixed_lam(hi, &mut nu_work, &mut w_e);
+                g_hi = gh;
+            }
+            for iter in 0..32 {
+                if (g_hi - max_gross).abs() < 1e-7 && g_hi <= max_gross + 1e-7 {
+                    break;
+                }
+                if hi - lo <= 1e-12 * (1.0 + hi) {
+                    break;
+                }
+                // Safeguarded secant inside [lo, hi], falling back to bisection on every 3rd step.
+                let mid = if iter % 3 != 2 && (g_lo - g_hi) > 1e-12 {
+                    let sec = lo + (g_lo - max_gross) / (g_lo - g_hi) * (hi - lo);
+                    let margin = 0.05 * (hi - lo);
+                    sec.clamp(lo + margin, hi - margin)
+                } else {
+                    0.5 * (lo + hi)
+                };
+                let (gm, rm) = solve_nu_fixed_lam(mid, &mut nu_work, &mut w_e);
+                if (gm - max_gross).abs() < 1e-7 && rm < 1e-7 {
+                    hi = mid;
+                    g_hi = gm;
+                    break;
+                }
+                if gm > max_gross {
+                    lo = mid;
+                    g_lo = gm;
+                } else {
+                    hi = mid;
+                    g_hi = gm;
+                }
+            }
+            let (gf, rf) = solve_nu_fixed_lam(hi, &mut nu_work, &mut w_e);
+            nu_a.copy_from_slice(&nu_work);
+            lam_g = hi;
+            g0 = gf;
+            r0 = rf;
+        }
     }
-    if g0 > max_gross + 1e-3 && g0 > 1e-9 {
-        let sc = max_gross / g0;
-        for x in &mut w { *x *= sc; }
+    let _ = (g0, r0);
+
+    // Scatter compacted `w_e` and active `nu_a` back to full arrays.
+    for (k, &j) in idx_e.iter().enumerate() {
+        w[j] = w_e[k];
     }
-    w
+    for (a, &col) in active_cols.iter().enumerate() {
+        nu_full[col] = nu_a[a];
+    }
+    SoftQpSolution { w, nu: nu_full, lam_g }
+}
+
+/// Exact closed-form 1D primal response `(w_j*, -dw_j*/d(f_nu))` for a stock with piecewise-linear
+/// non-increasing continuation curve `c_row[0..grid_len]` on `[-grid_w_max, +grid_w_max]` (odd
+/// `grid_len`, `mid = grid_len / 2` at exact `w = 0`), solving:
+///   max_{|w|<=max_w} { (r - f_nu) w - 0.5 kap w^2 - bor (-w)_+ - lam_g |w|
+///                      + \int_0^w C(u) du - c1 |w - wp| - c32 |w - wp|^1.5 }
+/// Exact to machine precision (6-step binary search over half-grid + closed-form quadratic inside
+/// the active cell) with exact active-set Clarke derivative.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn costate_stock_primal_and_slope(
+    r: f64,
+    kap: f64,
+    bor: f64,
+    c1: f64,
+    c32: f64,
+    wp: f64,
+    c_row: &[f64],
+    grid_len: usize,
+    grid_w_max: f64,
+    dw: f64,
+    inv_dw: f64,
+    f_nu: f64,
+    lam_g: f64,
+    max_w: f64,
+) -> (f64, f64) {
+    let mid = grid_len / 2;
+    let c_at = |w: f64| -> f64 {
+        if w <= -grid_w_max {
+            return c_row[0];
+        }
+        if w >= grid_w_max {
+            return c_row[grid_len - 1];
+        }
+        let pos = (w + grid_w_max) * inv_dw;
+        let lo = (pos.floor() as usize).min(grid_len - 2);
+        let frac = pos - lo as f64;
+        c_row[lo] + (c_row[lo + 1] - c_row[lo]) * frac
+    };
+    let w_of = |k: usize| -> f64 { -grid_w_max + k as f64 * dw };
+
+    let solve_affine = |psi_k: f64, w_k: f64, q_seg: f64, s: f64, lo_clamp: f64, hi_clamp: f64| -> (f64, f64) {
+        let inv_q = 1.0 / q_seg;
+        let u_seg = psi_k * inv_q + w_k - wp;
+        let l1_seg = c1 * inv_q;
+        let a32_seg = 1.5 * c32 * inv_q;
+        let rem = (s * u_seg - l1_seg).max(0.0);
+        if a32_seg > 1e-14 {
+            let disc = (a32_seg * a32_seg + 4.0 * rem).sqrt();
+            let y = 0.5 * (disc - a32_seg);
+            let raw = wp + s * y * y;
+            let w_star = raw.clamp(lo_clamp, hi_clamp);
+            let deriv = if raw < lo_clamp || raw > hi_clamp {
+                0.0
+            } else if disc > 1e-18 {
+                inv_q * (2.0 * y / disc)
+            } else {
+                0.0
+            };
+            (w_star, deriv)
+        } else {
+            let raw = wp + s * rem;
+            let w_star = raw.clamp(lo_clamp, hi_clamp);
+            let deriv = if raw < lo_clamp || raw > hi_clamp { 0.0 } else { inv_q };
+            (w_star, deriv)
+        }
+    };
+
+    let base_pos = r - f_nu - lam_g;
+    let base_neg = r + bor - f_nu + lam_g;
+    let psi_pos_0 = base_pos + c_row[mid];
+    let psi_neg_0 = base_neg + c_row[mid];
+
+    let g_cost_0_plus = if wp > 0.0 {
+        -(c1 + 1.5 * c32 * wp.sqrt())
+    } else if wp < 0.0 {
+        c1 + 1.5 * c32 * (-wp).sqrt()
+    } else {
+        c1
+    };
+    if psi_pos_0 > g_cost_0_plus {
+        // Branch 1: unique optimum lies in (0, max_w].
+        let psi_pos = |w: f64| base_pos - kap * w + c_at(w);
+        if wp > 0.0 && wp <= max_w {
+            let p_wp = psi_pos(wp);
+            if p_wp.abs() <= c1 {
+                return (wp, 0.0);
+            }
+        }
+        let s = if wp <= 0.0 || (wp <= max_w && psi_pos(wp) > c1) { 1.0 } else { -1.0 };
+        let h_pos = |w: f64| psi_pos(w) - s * (c1 + 1.5 * c32 * (s * (w - wp)).max(0.0).sqrt());
+        let (w_lo, w_hi) = if s > 0.0 { (wp.max(0.0), max_w) } else { (0.0, wp.min(max_w)) };
+        if w_lo >= w_hi {
+            return (max_w, 0.0);
+        }
+        if h_pos(w_hi) >= 0.0 {
+            return (w_hi, 0.0);
+        }
+        if w_hi > grid_w_max && (w_lo >= grid_w_max || h_pos(grid_w_max) >= 0.0) {
+            return solve_affine(base_pos + c_row[grid_len - 1], 0.0, kap, s, 0.0, max_w);
+        }
+        let k_min = (mid + (w_lo * inv_dw).floor() as usize).min(grid_len - 2);
+        let k_max = (mid + (w_hi.min(grid_w_max) * inv_dw).ceil() as usize).min(grid_len - 1);
+        let (mut lo, mut hi) = (k_min, k_max);
+        while lo + 1 < hi {
+            let m = (lo + hi) >> 1;
+            let wm = w_of(m);
+            if wm <= w_lo || (wm < w_hi && h_pos(wm) >= 0.0) {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        let w_k = w_of(lo);
+        let q_seg = kap + (c_row[lo] - c_row[lo + 1]) * inv_dw;
+        let psi_k = base_pos - kap * w_k + c_row[lo];
+        return solve_affine(psi_k, w_k, q_seg, s, 0.0, max_w);
+    }
+
+    let g_cost_0_minus = if wp < 0.0 {
+        c1 + 1.5 * c32 * (-wp).sqrt()
+    } else if wp > 0.0 {
+        -(c1 + 1.5 * c32 * wp.sqrt())
+    } else {
+        -c1
+    };
+    if psi_neg_0 < g_cost_0_minus {
+        // Branch 2: unique optimum lies in [-max_w, 0).
+        let psi_neg = |w: f64| base_neg - kap * w + c_at(w);
+        if wp < 0.0 && wp >= -max_w {
+            let p_wp = psi_neg(wp);
+            if p_wp.abs() <= c1 {
+                return (wp, 0.0);
+            }
+        }
+        let s = if wp >= 0.0 || (wp >= -max_w && psi_neg(wp) < -c1) { -1.0 } else { 1.0 };
+        let h_neg = |w: f64| psi_neg(w) - s * (c1 + 1.5 * c32 * (s * (w - wp)).max(0.0).sqrt());
+        let (w_lo, w_hi) = if s < 0.0 { (-max_w, wp.min(0.0)) } else { (wp.max(-max_w), 0.0) };
+        if w_lo >= w_hi {
+            return (-max_w, 0.0);
+        }
+        if h_neg(w_lo) <= 0.0 {
+            return (w_lo, 0.0);
+        }
+        if w_lo < -grid_w_max && (w_hi <= -grid_w_max || h_neg(-grid_w_max) <= 0.0) {
+            return solve_affine(base_neg + c_row[0], 0.0, kap, s, -max_w, 0.0);
+        }
+        let k_min = (((w_lo.max(-grid_w_max) + grid_w_max) * inv_dw).floor() as usize).min(mid.saturating_sub(1));
+        let k_max = (((w_hi + grid_w_max) * inv_dw).ceil() as usize).min(mid);
+        let (mut lo, mut hi) = (k_min, k_max);
+        while lo + 1 < hi {
+            let m = (lo + hi) >> 1;
+            let wm = w_of(m);
+            if wm <= w_lo || (wm < w_hi && h_neg(wm) >= 0.0) {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        let w_k = w_of(lo);
+        let q_seg = kap + (c_row[lo] - c_row[lo + 1]) * inv_dw;
+        let psi_k = base_neg - kap * w_k + c_row[lo];
+        return solve_affine(psi_k, w_k, q_seg, s, -max_w, 0.0);
+    }
+
+    // Branch 3: flat at w = 0.
+    (0.0, 0.0)
+}
+
+/// Exact Nonlinear Costate Portfolio Solver (Active-Set Cholesky-Newton Dual):
+///   max_w  sum_j [ r_j w_j - 0.5 kappa_j w_j^2 - bor_j (-w_j)_+ + \int_0^{w_j} C_j(u) du
+///                  - c1_j |w_j - w_pre_j| - c32_j |w_j - w_pre_j|^1.5 ]
+///          - 0.5 * sum_{c >= m_hard} soft_alpha[c] * (F_c^T w)^2
+///   s.t.   F_c^T w == 0  for c < m_hard,  |w_j| <= max_w,  sum_j |w_j| <= max_gross,  w_j == 0 if !elig_j.
+///
+/// Directly deploys the exact nonlinear decreasing costate `psi_j(w) = r_j - kappa_j w + bor_j 1[w<0] + C_j(w)`
+/// with ZERO tangent-line linearization (`qp_coefficients`), ZERO holding-time `D` division, and ZERO post-hoc
+/// gross rescaling. `cont_grid` is `[N * grid_len]` row-major on `[-grid_w_max, +grid_w_max]` (odd `grid_len`).
+#[allow(clippy::too_many_arguments)]
+pub fn solve_exact_costate_portfolio(
+    r: &[f64],
+    kappa: &[f64],
+    bor: &[f64],
+    cont_grid: &[f32],
+    grid_len: usize,
+    grid_w_max: f64,
+    c1: &[f32],
+    c32: &[f32],
+    elig: &[bool],
+    f_day: &[f32],
+    m_hard: usize,
+    soft_alpha: &[f64],
+    w_pre: &[f64],
+    max_w: f64,
+    max_gross: f64,
+) -> SoftQpSolution {
+    let n = r.len();
+    assert!(grid_len >= 3 && grid_len % 2 == 1, "costate grid_len must be odd >= 3");
+    assert_eq!(cont_grid.len(), n * grid_len);
+    let k_soft = soft_alpha.len();
+    let m_tot = m_hard + k_soft;
+    let mut w = vec![0.0f64; n];
+    let mut nu_full = vec![0.0f64; m_tot];
+
+    let mut active_cols: Vec<usize> = Vec::with_capacity(m_tot);
+    let mut inv_p_a: Vec<f64> = Vec::with_capacity(m_tot);
+    for c in 0..m_hard {
+        active_cols.push(c);
+        inv_p_a.push(0.0);
+    }
+    for k in 0..k_soft {
+        if soft_alpha[k] > 1e-9 {
+            active_cols.push(m_hard + k);
+            inv_p_a.push(1.0 / soft_alpha[k]);
+        }
+    }
+    let ma = active_cols.len();
+    if ma == 0 {
+        return SoftQpSolution { w, nu: nu_full, lam_g: 0.0 };
+    }
+
+    let mut idx_e: Vec<usize> = Vec::with_capacity(n / 2 + 16);
+    for j in 0..n {
+        if elig[j] {
+            idx_e.push(j);
+        }
+    }
+    let ne = idx_e.len();
+    if ne == 0 {
+        return SoftQpSolution { w, nu: nu_full, lam_g: 0.0 };
+    }
+
+    let dw = 2.0 * grid_w_max / (grid_len - 1) as f64;
+    let inv_dw = 1.0 / dw;
+
+    let mut r_e = Vec::with_capacity(ne);
+    let mut kap_e = Vec::with_capacity(ne);
+    let mut bor_e = Vec::with_capacity(ne);
+    let mut c1_e = Vec::with_capacity(ne);
+    let mut c32_e = Vec::with_capacity(ne);
+    let mut wp_e = Vec::with_capacity(ne);
+    let mut cont_e = vec![0.0f64; ne * grid_len];
+    let mut f_e = Vec::with_capacity(ne * ma);
+    let mut h_upper = vec![0.0f64; ma * ma];
+    let mut sum_inv_q = 0.0f64;
+    let mut max_abs_psi = 0.0f64;
+
+    for (k, &j) in idx_e.iter().enumerate() {
+        let kj = kappa[j].max(1e-7);
+        let inv_q = 1.0 / kj;
+        sum_inv_q += inv_q;
+        r_e.push(r[j]);
+        kap_e.push(kj);
+        bor_e.push(bor[j].max(0.0));
+        c1_e.push(f64::from(c1[j]).max(0.0));
+        c32_e.push(f64::from(c32[j]).max(0.0));
+        wp_e.push(w_pre[j]);
+
+        // Copy continuation grid to f64 and enforce exact monotone non-increasing order.
+        let src = &cont_grid[j * grid_len..(j + 1) * grid_len];
+        let dst = &mut cont_e[k * grid_len..(k + 1) * grid_len];
+        dst[0] = f64::from(src[0]);
+        for g in 1..grid_len {
+            dst[g] = f64::from(src[g]).min(dst[g - 1]);
+        }
+        max_abs_psi = max_abs_psi
+            .max((r[j] + dst[0]).abs())
+            .max((r[j] + bor[j] + dst[grid_len - 1]).abs());
+
+        let fj = &f_day[j * m_tot..(j + 1) * m_tot];
+        let row_start = f_e.len();
+        for &col in &active_cols {
+            f_e.push(f64::from(fj[col]));
+        }
+        let fr = &f_e[row_start..row_start + ma];
+        for a in 0..ma {
+            let fa = fr[a] * inv_q;
+            if fa == 0.0 {
+                continue;
+            }
+            for b in a..ma {
+                h_upper[a * ma + b] += fa * fr[b];
+            }
+        }
+    }
+    for a in 0..ma {
+        for b in 0..a {
+            h_upper[a * ma + b] = h_upper[b * ma + a];
+        }
+        h_upper[a * ma + a] += inv_p_a[a] + 1e-9;
+    }
+
+    let mut w_e = vec![0.0f64; ne];
+
+    let eval_system = |nu_a: &[f64],
+                       lam_g: f64,
+                       need_jac: bool,
+                       w_buf: &mut [f64],
+                       res_out: &mut [f64],
+                       jac_out: &mut [f64],
+                       s_out: &mut [f64]|
+     -> (f64, f64) {
+        res_out.fill(0.0);
+        if need_jac {
+            jac_out.fill(0.0);
+            s_out.fill(0.0);
+        }
+        let mut gross = 0.0f64;
+        let mut t_diag = 0.0f64;
+        for k in 0..ne {
+            let fr = &f_e[k * ma..(k + 1) * ma];
+            let mut f_nu = 0.0;
+            for a in 0..ma {
+                f_nu += fr[a] * nu_a[a];
+            }
+            let c_row = &cont_e[k * grid_len..(k + 1) * grid_len];
+            let (wk, dk) = costate_stock_primal_and_slope(
+                r_e[k], kap_e[k], bor_e[k], c1_e[k], c32_e[k], wp_e[k],
+                c_row, grid_len, grid_w_max, dw, inv_dw, f_nu, lam_g, max_w,
+            );
+            w_buf[k] = wk;
+            if wk != 0.0 {
+                gross += wk.abs();
+                for a in 0..ma {
+                    res_out[a] += fr[a] * wk;
+                }
+                if need_jac && dk > 0.0 {
+                    t_diag += dk;
+                    let sg = if wk > 0.0 { dk } else { -dk };
+                    for a in 0..ma {
+                        let fa = fr[a];
+                        let d_fa = dk * fa;
+                        s_out[a] += sg * fa;
+                        for b in a..ma {
+                            jac_out[a * ma + b] += d_fa * fr[b];
+                        }
+                    }
+                }
+            }
+        }
+        for a in 0..ma {
+            res_out[a] -= inv_p_a[a] * nu_a[a];
+        }
+        if need_jac {
+            for a in 0..ma {
+                for b in 0..a {
+                    jac_out[a * ma + b] = jac_out[b * ma + a];
+                }
+                jac_out[a * ma + a] += inv_p_a[a];
+            }
+        }
+        (gross, t_diag)
+    };
+
+    let solve_nu_fixed_lam = |lam_g: f64, nu_a: &mut [f64], w_buf: &mut [f64]| -> (f64, f64) {
+        let mut res = vec![0.0f64; ma];
+        let mut res_try = vec![0.0f64; ma];
+        let mut jac = vec![0.0f64; ma * ma];
+        let mut s_tmp = vec![0.0f64; ma];
+        let mut step = vec![0.0f64; ma];
+        let mut nu_try = vec![0.0f64; ma];
+        let mut best_nu = nu_a.to_vec();
+        let mut best_r;
+
+        let (mut gross, _) = eval_system(nu_a, lam_g, true, w_buf, &mut res, &mut jac, &mut s_tmp);
+        let mut r_norm = res.iter().map(|x| x * x).sum::<f64>().sqrt();
+        best_r = r_norm;
+        best_nu.copy_from_slice(nu_a);
+
+        for _ in 0..28 {
+            if r_norm < 1e-9 {
+                break;
+            }
+            for idx in 0..ma * ma {
+                jac[idx] += 1e-6 * h_upper[idx];
+            }
+            solve_spd_tiny_into(&jac, &res, ma, &mut step);
+
+            let mut accepted = false;
+            let mut alpha = 1.0f64;
+            for _ in 0..5 {
+                for a in 0..ma {
+                    nu_try[a] = nu_a[a] + alpha * step[a];
+                }
+                let (g_try, _) =
+                    eval_system(&nu_try, lam_g, false, w_buf, &mut res_try, &mut jac, &mut s_tmp);
+                let r_try = res_try.iter().map(|x| x * x).sum::<f64>().sqrt();
+                if r_try < r_norm * (1.0 - 1e-4 * alpha) || r_try < 1e-9 {
+                    nu_a.copy_from_slice(&nu_try);
+                    r_norm = r_try;
+                    gross = g_try;
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                solve_spd_tiny_into(&h_upper, &res, ma, &mut step);
+                for a in 0..ma {
+                    nu_a[a] += 0.85 * step[a];
+                }
+                let (g_try, _) =
+                    eval_system(nu_a, lam_g, false, w_buf, &mut res_try, &mut jac, &mut s_tmp);
+                r_norm = res_try.iter().map(|x| x * x).sum::<f64>().sqrt();
+                gross = g_try;
+            }
+            if r_norm < best_r {
+                best_r = r_norm;
+                best_nu.copy_from_slice(nu_a);
+            }
+            if r_norm < 1e-9 {
+                break;
+            }
+            let (g_j, _) = eval_system(nu_a, lam_g, true, w_buf, &mut res, &mut jac, &mut s_tmp);
+            r_norm = res.iter().map(|x| x * x).sum::<f64>().sqrt();
+            gross = g_j;
+            if r_norm < best_r {
+                best_r = r_norm;
+                best_nu.copy_from_slice(nu_a);
+            }
+        }
+        let _ = gross;
+        nu_a.copy_from_slice(&best_nu);
+        let (g_fin, _) = eval_system(nu_a, lam_g, false, w_buf, &mut res, &mut jac, &mut s_tmp);
+        let r_fin = res.iter().map(|x| x * x).sum::<f64>().sqrt();
+        (g_fin, r_fin)
+    };
+
+    let mut nu_a = vec![0.0f64; ma];
+    let mut lam_g = 0.0f64;
+    let (mut g0, mut r0) = solve_nu_fixed_lam(0.0, &mut nu_a, &mut w_e);
+
+    if g0 > max_gross + 1e-7 {
+        let mp = ma + 1;
+        let mut res = vec![0.0f64; ma];
+        let mut res_try = vec![0.0f64; ma];
+        let mut jac = vec![0.0f64; ma * ma];
+        let mut s_vec = vec![0.0f64; ma];
+        let mut kkt_mat = vec![0.0f64; mp * mp];
+        let mut kkt_rhs = vec![0.0f64; mp];
+        let mut kkt_step = vec![0.0f64; mp];
+        let mut nu_try = vec![0.0f64; ma];
+        let mut lam_cur = 0.0f64;
+        let mut nu_cur = nu_a.clone();
+        let mut g_cur = g0;
+        let mut r_cur = r0;
+        let mut converged = false;
+
+        for _ in 0..24 {
+            let (g_val, t_val) =
+                eval_system(&nu_cur, lam_cur, true, &mut w_e, &mut res, &mut jac, &mut s_vec);
+            g_cur = g_val;
+            let r1_sq: f64 = res.iter().map(|x| x * x).sum();
+            r_cur = r1_sq.sqrt();
+            let r2 = g_cur - max_gross;
+            if r_cur < 1e-8 && r2.abs() < 1e-7 {
+                converged = true;
+                break;
+            }
+            let merit = r1_sq + r2 * r2;
+            kkt_mat.fill(0.0);
+            for a in 0..ma {
+                for b in 0..ma {
+                    kkt_mat[a * mp + b] = jac[a * ma + b] + 1e-6 * h_upper[a * ma + b];
+                }
+                kkt_mat[a * mp + ma] = s_vec[a];
+                kkt_mat[ma * mp + a] = s_vec[a];
+                kkt_rhs[a] = res[a];
+            }
+            kkt_mat[ma * mp + ma] = t_val + 1e-6 * sum_inv_q.max(1.0);
+            kkt_rhs[ma] = r2;
+            solve_spd_tiny_into(&kkt_mat, &kkt_rhs, mp, &mut kkt_step);
+
+            let mut alpha = 1.0f64;
+            let mut accepted = false;
+            for _ in 0..6 {
+                let lam_try = (lam_cur + alpha * kkt_step[ma]).max(0.0);
+                for a in 0..ma {
+                    nu_try[a] = nu_cur[a] + alpha * kkt_step[a];
+                }
+                let (g_try, _) =
+                    eval_system(&nu_try, lam_try, false, &mut w_e, &mut res_try, &mut jac, &mut s_vec);
+                let r1_try_sq: f64 = res_try.iter().map(|x| x * x).sum();
+                let r2_try = g_try - max_gross;
+                let merit_try = r1_try_sq + r2_try * r2_try;
+                if merit_try < merit * (1.0 - 1e-4 * alpha)
+                    || (r1_try_sq.sqrt() < 1e-8 && r2_try.abs() < 1e-7)
+                {
+                    nu_cur.copy_from_slice(&nu_try);
+                    lam_cur = lam_try;
+                    g_cur = g_try;
+                    r_cur = r1_try_sq.sqrt();
+                    accepted = true;
+                    break;
+                }
+                alpha *= 0.5;
+            }
+            if !accepted {
+                break;
+            }
+        }
+
+        if converged && lam_cur >= 0.0 {
+            nu_a.copy_from_slice(&nu_cur);
+            lam_g = lam_cur;
+            g0 = g_cur;
+            r0 = r_cur;
+        } else {
+            let mut lo = 0.0f64;
+            let mut g_lo = g0;
+            let mut hi = if lam_cur > 1e-9 && g_cur <= max_gross {
+                lam_cur
+            } else {
+                max_abs_psi.max(0.01)
+            };
+            let mut nu_work = nu_a.clone();
+            let (mut g_hi, _) = solve_nu_fixed_lam(hi, &mut nu_work, &mut w_e);
+            while g_hi > max_gross && hi < 1e4 {
+                lo = hi;
+                g_lo = g_hi;
+                hi *= 2.0;
+                let (gh, _) = solve_nu_fixed_lam(hi, &mut nu_work, &mut w_e);
+                g_hi = gh;
+            }
+            for iter in 0..32 {
+                if (g_hi - max_gross).abs() < 1e-7 && g_hi <= max_gross + 1e-7 {
+                    break;
+                }
+                if hi - lo <= 1e-12 * (1.0 + hi) {
+                    break;
+                }
+                let mid = if iter % 3 != 2 && (g_lo - g_hi) > 1e-12 {
+                    let sec = lo + (g_lo - max_gross) / (g_lo - g_hi) * (hi - lo);
+                    let margin = 0.05 * (hi - lo);
+                    sec.clamp(lo + margin, hi - margin)
+                } else {
+                    0.5 * (lo + hi)
+                };
+                let (gm, rm) = solve_nu_fixed_lam(mid, &mut nu_work, &mut w_e);
+                if (gm - max_gross).abs() < 1e-7 && rm < 1e-7 {
+                    hi = mid;
+                    g_hi = gm;
+                    break;
+                }
+                if gm > max_gross {
+                    lo = mid;
+                    g_lo = gm;
+                } else {
+                    hi = mid;
+                    g_hi = gm;
+                }
+            }
+            let (gf, rf) = solve_nu_fixed_lam(hi, &mut nu_work, &mut w_e);
+            nu_a.copy_from_slice(&nu_work);
+            lam_g = hi;
+            g0 = gf;
+            r0 = rf;
+        }
+    }
+    let _ = (g0, r0);
+
+    for (k, &j) in idx_e.iter().enumerate() {
+        w[j] = w_e[k];
+    }
+    for (a, &col) in active_cols.iter().enumerate() {
+        nu_full[col] = nu_a[a];
+    }
+    SoftQpSolution { w, nu: nu_full, lam_g }
 }
 
 /// Exact Multi-Factor Convex Cost-Aware KKT Portfolio Solver:
@@ -2260,7 +3316,7 @@ pub fn evaluate_scores_truth(
                 let a = f64::from(corpus.daily_adv[base + j]).max(1e6);
                 mu_buf[j] = ic_h * sg * sqrt_h * z;
                 q_buf[j] = (gamma * h_days * sg * sg).max(1e-5);
-                let b_bps = if a >= 200e6 { 50.0 } else if a >= 30e6 { 150.0 } else { 350.0 };
+                let b_bps = borrow_bps(a);
                 bor_buf[j] = h_days * (b_bps * 1e-4) / 252.0;
                 c1_buf[j] = (base_half_spread(a) + 0.75e-4) as f32;
                 c32_buf[j] = (0.12 * sg * (book_notional / (a / 12.0).max(5e5)).sqrt()) as f32;
@@ -2680,33 +3736,84 @@ pub fn run_pit_baselines(args: PitBaselinesArgs) -> Result<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn synthetic_corpus(n_days: usize, n_stocks: usize) -> PitDailyCorpus {
+    PitDailyCorpus {
+        version: 1,
+        n_days,
+        n_stocks,
+        pit_top_k: n_stocks,
+        symbols: (0..n_stocks).map(|i| format!("S{i}")).collect(),
+        delisted: vec![false; n_stocks],
+        day_ts_ms: (0..n_days).map(|d| 1_640_995_200_000 + d as i64 * 86_400_000).collect(),
+        day_ymd: vec![(2023, 6, 1); n_days],
+        spy_price_1d: vec![0.0; n_days],
+        spy_tr_1d: vec![0.0; n_days],
+        rf_1d: vec![0.05 / 252.0; n_days],
+        active: vec![true; n_days * n_stocks],
+        pit_eligible: vec![true; n_days * n_stocks],
+        ret_1d_simple: vec![0.0; n_days * n_stocks],
+        delist_term_ret: vec![0.0; n_days * n_stocks],
+        daily_adv: vec![500e6; n_days * n_stocks],
+        sigma_1d: vec![0.02; n_days * n_stocks],
+        beta_60d: vec![1.0; n_days * n_stocks],
+        raw_feat: vec![0.0; n_days * n_stocks * N_RAW_FEAT],
+        macro_raw: vec![0.0; n_days * N_MACRO_RAW],
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn synthetic_corpus(n_days: usize, n_stocks: usize) -> PitDailyCorpus {
-        PitDailyCorpus {
-            version: 1,
-            n_days,
-            n_stocks,
-            pit_top_k: n_stocks,
-            symbols: (0..n_stocks).map(|i| format!("S{i}")).collect(),
-            delisted: vec![false; n_stocks],
-            day_ts_ms: (0..n_days).map(|d| 1_640_995_200_000 + d as i64 * 86_400_000).collect(),
-            day_ymd: vec![(2023, 6, 1); n_days],
-            spy_price_1d: vec![0.0; n_days],
-            spy_tr_1d: vec![0.0; n_days],
-            rf_1d: vec![0.05 / 252.0; n_days],
-            active: vec![true; n_days * n_stocks],
-            pit_eligible: vec![true; n_days * n_stocks],
-            ret_1d_simple: vec![0.0; n_days * n_stocks],
-            delist_term_ret: vec![0.0; n_days * n_stocks],
-            daily_adv: vec![500e6; n_days * n_stocks],
-            sigma_1d: vec![0.02; n_days * n_stocks],
-            beta_60d: vec![1.0; n_days * n_stocks],
-            raw_feat: vec![0.0; n_days * n_stocks * N_RAW_FEAT],
-            macro_raw: vec![0.0; n_days * N_MACRO_RAW],
+    /// The soft-factor QP's multipliers satisfy each stock's stationarity condition: the coupled
+    /// gradient `mu - q w - F'nu - lam_g sign(w)` (short side `+ bor`) equals the marginal trade cost
+    /// for a trading name and lies within `±c1` for a name that does not trade. The coupled costate
+    /// (`costate_learn::train_costate`) relies on this to read the solver's continuation.
+    #[test]
+    fn soft_factor_qp_duals_satisfy_stationarity() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(7);
+        let (n, m_hard, k_soft) = (300usize, 2usize, 3usize);
+        let m = m_hard + k_soft;
+        for max_gross in [10.0, 1.0] {
+            let mu: Vec<f64> = (0..n).map(|_| rng.random_range(-4e-4..4e-4)).collect();
+            let q: Vec<f64> = (0..n).map(|_| rng.random_range(0.02..0.08)).collect();
+            let bor: Vec<f64> = (0..n).map(|_| rng.random_range(0.0..2e-5)).collect();
+            let c1: Vec<f32> = (0..n).map(|_| rng.random_range(5e-5f32..3e-4)).collect();
+            let c32: Vec<f32> = (0..n).map(|_| rng.random_range(0.0f32..3e-3)).collect();
+            let elig: Vec<bool> = (0..n).map(|j| j % 17 != 0).collect();
+            let f: Vec<f32> = (0..n * m)
+                .map(|k| if k % m == 0 { 1.0 / (n as f32).sqrt() } else { rng.random_range(-0.1f32..0.1) })
+                .collect();
+            let soft = vec![2e-3, 1e-3, 0.0];
+            let w_pre: Vec<f64> = (0..n).map(|_| rng.random_range(-0.01..0.01)).collect();
+            let max_w = 0.02;
+            let sol = solve_exact_soft_factor_cost_qp_duals(
+                &mu, &q, &bor, &c1, &c32, &elig, &f, m_hard, &soft, &w_pre, max_w, max_gross,
+            );
+            let gross: f64 = sol.w.iter().map(|x| x.abs()).sum();
+            assert!(gross <= max_gross + 1e-3, "gross {gross}");
+            if max_gross < 2.0 {
+                assert!(sol.lam_g > 0.0, "the gross cap binds in the second instance");
+            }
+            for j in (0..n).filter(|&j| elig[j]) {
+                let (w, dw) = (sol.w[j], sol.w[j] - w_pre[j]);
+                if w.abs() >= max_w - 1e-12 || w == 0.0 {
+                    continue; // name cap or the borrow kink: a further multiplier
+                }
+                let side = if w > 0.0 { mu[j] - sol.lam_g } else { mu[j] + bor[j] + sol.lam_g };
+                let grad = side - q[j] * w - sol.factor_flow(&f, j);
+                let (c, k) = (f64::from(c1[j]), f64::from(c32[j]));
+                if dw.abs() > 1e-12 {
+                    let want = dw.signum() * (c + 1.5 * k * dw.abs().sqrt());
+                    assert!((grad - want).abs() < 1e-8, "trading name {j}: grad {grad} vs marginal cost {want}");
+                } else {
+                    assert!(grad.abs() <= c + 1e-9, "idle name {j}: |grad| {grad} > c {c}");
+                }
+            }
         }
     }
+
 
     #[test]
     fn truth_accounting_exact_drift_financing_unclipped_crash_and_delisting() {
@@ -2860,5 +3967,164 @@ mod tests {
         let f0_soft: f64 = (0..32).map(|j| f64::from(fd_soft[j * srm.m_tot + 2]) * w_soft[j]).sum::<f64>().abs();
         assert!(f0_soft < f0_diag * 0.90, "soft PCA penalty must damp factor exposure: diag={f0_diag} soft={f0_soft}");
         assert!(w_soft.iter().map(|x| x.abs()).sum::<f64>() > 0.1, "soft QP should preserve alpha");
+    }
+
+    #[test]
+    fn exact_costate_portfolio_satisfies_kkt_and_matches_linear_qp() {
+        let n = 48usize;
+        let m_hard = 2usize;
+        let k_soft = 3usize;
+        let m_tot = m_hard + k_soft;
+        let grid_len = 121usize;
+        let grid_w_max = 0.03f64;
+        let dw = 2.0 * grid_w_max / (grid_len - 1) as f64;
+        let max_w = 0.025f64;
+
+        // Build deterministic well-conditioned factor matrix F [N, m_tot].
+        let mut f_day = vec![0.0f32; n * m_tot];
+        for j in 0..n {
+            f_day[j * m_tot] = 1.0 / (n as f32).sqrt();
+            f_day[j * m_tot + 1] = ((j as f64 / n as f64) - 0.5) as f32;
+            for k in 0..k_soft {
+                f_day[j * m_tot + m_hard + k] = (((j * (k + 3) + 1) as f64) * 0.43).sin() as f32;
+            }
+        }
+        let elig: Vec<bool> = (0..n).map(|j| j % 11 != 0).collect();
+        let r: Vec<f64> = (0..n).map(|j| (((j * 17 + 3) as f64 * 0.61).sin()) * 3e-3).collect();
+        let kap: Vec<f64> = (0..n).map(|j| 0.005 + 0.03 * ((j % 7) as f64 / 6.0)).collect();
+        let bor: Vec<f64> = (0..n).map(|j| 5e-5 + 1.5e-4 * ((j % 5) as f64 / 4.0)).collect();
+        let c1: Vec<f32> = (0..n).map(|j| (2e-4 + 4e-4 * ((j % 4) as f64 / 3.0)) as f32).collect();
+        let c32: Vec<f32> = (0..n).map(|j| (0.002 + 0.008 * ((j % 6) as f64 / 5.0)) as f32).collect();
+        let w_pre: Vec<f64> = (0..n)
+            .map(|j| match j % 9 {
+                0 => 0.031,  // drifted past +max_w
+                1 => -0.029, // drifted past -max_w
+                2 => 0.0,
+                _ => (((j * 13) as f64 * 0.5).cos()) * 0.018,
+            })
+            .collect();
+        let soft_alpha = [0.8, 0.4, 0.2];
+
+        // 1. Exact equivalence with `solve_exact_soft_factor_cost_qp_duals` for linear continuation:
+        //    C_j(w) = c0_j - q_ext_j * w  ==>  mu_eff = r + c0, q_eff = kap + q_ext.
+        let mut lin_cont = vec![0.0f32; n * grid_len];
+        let mut mu_eq = vec![0.0f64; n];
+        let mut q_eq = vec![0.0f64; n];
+        for j in 0..n {
+            let c0 = (((j * 5) as f64 * 0.7).cos()) * 1e-3;
+            let q_ext = 0.04 + 0.05 * ((j % 3) as f64);
+            mu_eq[j] = r[j] + c0;
+            q_eq[j] = kap[j] + q_ext;
+            for g in 0..grid_len {
+                let w = -grid_w_max + g as f64 * dw;
+                lin_cont[j * grid_len + g] = (c0 - q_ext * w) as f32;
+            }
+        }
+        for max_gross in [2.0, 0.35] {
+            let sol_qp = solve_exact_soft_factor_cost_qp_duals(
+                &mu_eq, &q_eq, &bor, &c1, &c32, &elig, &f_day, m_hard, &soft_alpha, &w_pre, max_w, max_gross,
+            );
+            let sol_c = solve_exact_costate_portfolio(
+                &r, &kap, &bor, &lin_cont, grid_len, grid_w_max, &c1, &c32, &elig, &f_day, m_hard, &soft_alpha,
+                &w_pre, max_w, max_gross,
+            );
+            let max_dw = sol_qp.w.iter().zip(&sol_c.w).map(|(a, b)| (a - b).abs()).fold(0.0f64, f64::max);
+            assert!(max_dw < 1e-6, "linear continuation must match QP (max_gross={max_gross}): max_dw={max_dw}");
+            assert!((sol_qp.lam_g - sol_c.lam_g).abs() < 1e-6);
+        }
+
+        // 2. Nonlinear S-shaped continuation C_j(w) = -a_j * tanh(w / scale_j) + b_j:
+        //    verify exact KKT stationarity for EVERY eligible stock under both slack and binding gross!
+        let mut nl_cont = vec![0.0f32; n * grid_len];
+        for j in 0..n {
+            let amp = 0.0012 + 0.0008 * ((j % 4) as f64);
+            let shift = 0.0006 * (((j * 7) as f64).sin());
+            let sc = 0.006 + 0.004 * ((j % 3) as f64);
+            for g in 0..grid_len {
+                let w = -grid_w_max + g as f64 * dw;
+                nl_cont[j * grid_len + g] = (shift - amp * (w / sc).tanh()) as f32;
+            }
+        }
+        let interp_c = |j: usize, w: f64| -> f64 {
+            let row = &nl_cont[j * grid_len..(j + 1) * grid_len];
+            let pos = ((w + grid_w_max) / dw).clamp(0.0, (grid_len - 1) as f64);
+            let lo = (pos.floor() as usize).min(grid_len - 2);
+            let f = pos - lo as f64;
+            f64::from(row[lo]) * (1.0 - f) + f64::from(row[lo + 1]) * f
+        };
+        for max_gross in [2.0, 0.30] {
+            let sol = solve_exact_costate_portfolio(
+                &r, &kap, &bor, &nl_cont, grid_len, grid_w_max, &c1, &c32, &elig, &f_day, m_hard, &soft_alpha,
+                &w_pre, max_w, max_gross,
+            );
+            // Hard constraints F_c^T w == 0 and soft dual consistency nu_c == alpha_c F_c^T w
+            for c_i in 0..m_tot {
+                let fw: f64 = (0..n).map(|j| f64::from(f_day[j * m_tot + c_i]) * sol.w[j]).sum();
+                if c_i < m_hard {
+                    assert!(fw.abs() < 1e-6, "hard constraint {c_i} violated: {fw}");
+                } else {
+                    let want = soft_alpha[c_i - m_hard] * fw;
+                    assert!((sol.nu[c_i] - want).abs() < 1e-6, "soft dual {c_i}: {} vs {want}", sol.nu[c_i]);
+                }
+            }
+            let gross: f64 = sol.w.iter().map(|x| x.abs()).sum();
+            assert!(gross <= max_gross + 1e-6, "gross {gross} > {max_gross}");
+            if max_gross < 0.5 {
+                assert!(sol.lam_g > 0.0 && (gross - max_gross).abs() < 1e-5, "gross should bind: g={gross} lam={}", sol.lam_g);
+            } else {
+                assert_eq!(sol.lam_g, 0.0);
+            }
+            // Per-stock KKT stationarity
+            for j in 0..n {
+                if !elig[j] {
+                    assert_eq!(sol.w[j], 0.0);
+                    continue;
+                }
+                let wj = sol.w[j];
+                assert!(wj.abs() <= max_w + 1e-12);
+                let fl = sol.factor_flow(&f_day, j);
+                let c1j = f64::from(c1[j]);
+                let c32j = f64::from(c32[j]);
+                let dw_j = wj - w_pre[j];
+                let grad_trade = |delta: f64| -> (f64, f64) {
+                    if delta > 1e-12 {
+                        let g = c1j + 1.5 * c32j * delta.sqrt();
+                        (g, g)
+                    } else if delta < -1e-12 {
+                        let g = -(c1j + 1.5 * c32j * (-delta).sqrt());
+                        (g, g)
+                    } else {
+                        (-c1j, c1j)
+                    }
+                };
+                let (tc_lo, tc_hi) = grad_trade(dw_j);
+                let psi_at_w = |side: f64| -> f64 {
+                    r[j] - kap[j] * wj + interp_c(j, wj) - fl + if side < 0.0 { bor[j] + sol.lam_g } else { -sol.lam_g }
+                };
+                if wj > 1e-12 {
+                    let g = psi_at_w(1.0);
+                    if wj >= max_w - 1e-11 {
+                        assert!(g >= tc_lo - 1e-6, "j={j} capped long: g={g} < tc_lo={tc_lo}");
+                    } else {
+                        assert!(g >= tc_lo - 1e-6 && g <= tc_hi + 1e-6, "j={j} long KKT: g={g} not in [{tc_lo},{tc_hi}]");
+                    }
+                } else if wj < -1e-12 {
+                    let g = psi_at_w(-1.0);
+                    if wj <= -max_w + 1e-11 {
+                        assert!(g <= tc_hi + 1e-6, "j={j} capped short: g={g} > tc_hi={tc_hi}");
+                    } else {
+                        assert!(g >= tc_lo - 1e-6 && g <= tc_hi + 1e-6, "j={j} short KKT: g={g} not in [{tc_lo},{tc_hi}]");
+                    }
+                } else {
+                    // wj == 0: subdifferential of psi at 0 is [psi(0+), psi(0-)]; must intersect [tc_lo, tc_hi].
+                    let p_plus = psi_at_w(1.0);
+                    let p_minus = psi_at_w(-1.0);
+                    assert!(
+                        p_plus <= tc_hi + 1e-6 && p_minus >= tc_lo - 1e-6,
+                        "j={j} flat KKT: [{p_plus}, {p_minus}] misses [{tc_lo}, {tc_hi}]"
+                    );
+                }
+            }
+        }
     }
 }

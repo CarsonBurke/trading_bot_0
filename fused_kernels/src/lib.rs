@@ -85,6 +85,182 @@ extern "C" {
     fn fk_timer_start(timer: *mut std::ffi::c_void) -> i32;
     fn fk_timer_stop(timer: *mut std::ffi::c_void) -> f64;
     fn fk_timer_free(timer: *mut std::ffi::c_void);
+    fn fk_costate_bellman_target_tensors(
+        psi1: *const C_tensor,
+        hold1: *const C_tensor,
+        drift: *const C_tensor,
+        next_ok: *const C_tensor,
+        c1: *const C_tensor,
+        c32: *const C_tensor,
+        reward: *const C_tensor,
+        kappa: *const C_tensor,
+        borrow: *const C_tensor,
+        sigma: *const C_tensor,
+        w_max: f64,
+        psi_unit: f64,
+        w_cap: f64,
+        normalize_psi: i64,
+        outputs: *mut *mut C_tensor,
+    ) -> i32;
+    #[allow(clippy::too_many_arguments)]
+    fn fk_costate_trainer_new_cpp(
+        x_norm: *const C_tensor,
+        y_psi_norm: *const C_tensor,
+        y_hold: *const C_tensor,
+        w0: *const C_tensor,
+        b0: *const C_tensor,
+        w1: *const C_tensor,
+        b1: *const C_tensor,
+        w2: *const C_tensor,
+        b2: *const C_tensor,
+        m0: *const C_tensor,
+        v0: *const C_tensor,
+        m1: *const C_tensor,
+        v1: *const C_tensor,
+        m2: *const C_tensor,
+        v2: *const C_tensor,
+        m3: *const C_tensor,
+        v3: *const C_tensor,
+        m4: *const C_tensor,
+        v4: *const C_tensor,
+        m5: *const C_tensor,
+        v5: *const C_tensor,
+        steps_per_round: i64,
+        batch: i64,
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        eps: f64,
+        wd: f64,
+        trainer_out: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn fk_costate_trainer_round_cpp(
+        trainer: *mut std::ffi::c_void,
+        idx: *const C_tensor,
+        adam_step_start: i64,
+        final_loss_out: *mut f64,
+    ) -> i32;
+    fn fk_costate_trainer_free_cpp(trainer: *mut std::ffi::c_void);
+    #[allow(clippy::too_many_arguments)]
+    fn fk_costate_bellman_trainer_new_cpp(
+        x_cur_norm: *const C_tensor,
+        x_nxt_norm: *const C_tensor,
+        sigma_next: *const C_tensor,
+        shadow_long: *const C_tensor,
+        shadow_short: *const C_tensor,
+        drift: *const C_tensor,
+        next_ok: *const C_tensor,
+        c1: *const C_tensor,
+        c32: *const C_tensor,
+        reward: *const C_tensor,
+        kappa: *const C_tensor,
+        borrow: *const C_tensor,
+        sigma_cur: *const C_tensor,
+        w_cap: *const C_tensor,
+        w0: *const C_tensor,
+        b0: *const C_tensor,
+        w1: *const C_tensor,
+        b1: *const C_tensor,
+        w2: *const C_tensor,
+        b2: *const C_tensor,
+        m0: *const C_tensor,
+        v0: *const C_tensor,
+        m1: *const C_tensor,
+        v1: *const C_tensor,
+        m2: *const C_tensor,
+        v2: *const C_tensor,
+        m3: *const C_tensor,
+        v3: *const C_tensor,
+        m4: *const C_tensor,
+        v4: *const C_tensor,
+        m5: *const C_tensor,
+        v5: *const C_tensor,
+        grid: i64,
+        w_max: f64,
+        psi_unit: f64,
+        steps_per_round: i64,
+        batch: i64,
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        eps: f64,
+        wd: f64,
+        trainer_out: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn fk_costate_bellman_trainer_round_cpp(
+        trainer: *mut std::ffi::c_void,
+        idx: *const C_tensor,
+        adam_step_start: i64,
+        sync_loss: i64,
+        final_loss_out: *mut f64,
+    ) -> i32;
+    fn fk_costate_bellman_trainer_free_cpp(trainer: *mut std::ffi::c_void);
+    fn fk_res_costate_bellman_trainer_new_cpp(
+        x_cur_norm: *const C_tensor,
+        x_nxt_norm: *const C_tensor,
+        r_nxt: *const C_tensor,
+        kap_nxt: *const C_tensor,
+        bor_nxt: *const C_tensor,
+        scale_nxt: *const C_tensor,
+        drift: *const C_tensor,
+        next_ok: *const C_tensor,
+        c1_nxt: *const C_tensor,
+        c32_nxt: *const C_tensor,
+        scale_cur: *const C_tensor,
+        w_cap: *const C_tensor,
+        w0: *const C_tensor,
+        b0: *const C_tensor,
+        w1: *const C_tensor,
+        b1: *const C_tensor,
+        w2: *const C_tensor,
+        b2: *const C_tensor,
+        m0: *const C_tensor,
+        v0: *const C_tensor,
+        m1: *const C_tensor,
+        v1: *const C_tensor,
+        m2: *const C_tensor,
+        v2: *const C_tensor,
+        m3: *const C_tensor,
+        v3: *const C_tensor,
+        m4: *const C_tensor,
+        v4: *const C_tensor,
+        m5: *const C_tensor,
+        v5: *const C_tensor,
+        grid: i64,
+        w_max: f64,
+        steps_per_round: i64,
+        batch: i64,
+        lr: f64,
+        beta1: f64,
+        beta2: f64,
+        eps: f64,
+        wd: f64,
+        trainer_out: *mut *mut std::ffi::c_void,
+    ) -> i32;
+    fn fk_res_costate_bellman_trainer_round_cpp(
+        trainer: *mut std::ffi::c_void,
+        idx: *const C_tensor,
+        adam_step_start: i64,
+        sync_loss: i64,
+        final_loss_out: *mut f64,
+    ) -> i32;
+    fn fk_res_costate_bellman_trainer_free_cpp(trainer: *mut std::ffi::c_void);
+    #[allow(clippy::too_many_arguments)]
+    fn fk_os_costate_targets_tensors(
+        bar_psi_cont: *const C_tensor,
+        ret_res: *const C_tensor,
+        kap: *const C_tensor,
+        bor: *const C_tensor,
+        drift: *const C_tensor,
+        c1: *const C_tensor,
+        c32: *const C_tensor,
+        elig: *const C_tensor,
+        w_max: f64,
+        w_cap: f64,
+        beta: f64,
+        outputs: *mut *mut C_tensor,
+    ) -> i32;
+    fn fk_cuda_settled_memory_cpp(device: i64, allocated_out: *mut i64, reserved_out: *mut i64) -> i32;
 }
 
 /// Every failure these kernels can report is a shape, dtype, stride or device mismatch -
@@ -613,6 +789,460 @@ impl Drop for Timer {
     fn drop(&mut self) {
         unsafe { fk_timer_free(self.0) }
     }
+}
+
+/// Computes exact impact-aware Bellman targets `(y_psi, y_hold)` in a single fused GPU kernel
+/// (shared-memory `psi1`/`hold1`, 24-step register bisection for `impact_exact_marginal`).
+/// When `normalize_psi` is true, `y_psi` is divided by `sigma * psi_unit` on the fly.
+#[allow(clippy::too_many_arguments)]
+pub fn costate_bellman_target(
+    psi1: &Tensor,
+    hold1: &Tensor,
+    drift: &Tensor,
+    next_ok: &Tensor,
+    c1: &Tensor,
+    c32: &Tensor,
+    reward: &Tensor,
+    kappa: &Tensor,
+    borrow: &Tensor,
+    sigma: &Tensor,
+    w_max: f64,
+    psi_unit: f64,
+    w_cap: f64,
+    normalize_psi: bool,
+) -> (Tensor, Tensor) {
+    let mut outputs = [std::ptr::null_mut::<C_tensor>(); 2];
+    let status = unsafe {
+        fk_costate_bellman_target_tensors(
+            psi1.as_ptr(),
+            hold1.as_ptr(),
+            drift.as_ptr(),
+            next_ok.as_ptr(),
+            c1.as_ptr(),
+            c32.as_ptr(),
+            reward.as_ptr(),
+            kappa.as_ptr(),
+            borrow.as_ptr(),
+            sigma.as_ptr(),
+            w_max,
+            psi_unit,
+            w_cap,
+            i64::from(normalize_psi),
+            outputs.as_mut_ptr(),
+        )
+    };
+    assert_eq!(
+        status,
+        0,
+        "fused costate_bellman_target failed: {}",
+        last_error()
+    );
+    unsafe { (Tensor::from_ptr(outputs[0]), Tensor::from_ptr(outputs[1])) }
+}
+
+/// `(allocated, reserved)` caching-allocator MiB on CUDA `device`, after synchronizing and
+/// returning every cached block to the driver: the memory something still holds. CUDA only.
+pub fn cuda_settled_memory_mib(device: usize) -> (f64, f64) {
+    let (mut allocated, mut reserved) = (0i64, 0i64);
+    let status = unsafe { fk_cuda_settled_memory_cpp(device as i64, &mut allocated, &mut reserved) };
+    assert_eq!(status, 0, "cuda_settled_memory failed: {}", last_error());
+    (allocated as f64 / 1048576.0, reserved as f64 / 1048576.0)
+}
+
+/// AdamW hyperparameters of a [`CostateTrainer`].
+#[derive(Clone, Copy, Debug)]
+pub struct AdamW {
+    pub lr: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub wd: f64,
+}
+
+/// A fused CostateNet training session: rounds of `steps_per_round` SGD steps on GPU, updating
+/// the parameters and AdamW moments in place.
+///
+/// On NVIDIA CUDA the first round captures the whole round into one CUDA graph and every later
+/// round replays it, so a 300-round head captures once. (Capturing per round gave each round a
+/// private mempool that was never reused; jobs 43413 and 43414 ran out of device memory.) On
+/// ROCm the steps run as a plain launch loop.
+///
+/// The graph reads every tensor through the raw pointer it had at construction. They must all
+/// be contiguous, and the caller must update `y_psi_norm` and `y_hold` in place, never by
+/// rebinding. The trainer holds references, so their storage outlives it.
+pub struct CostateTrainer {
+    raw: std::ptr::NonNull<std::ffi::c_void>,
+    steps_per_round: i64,
+    batch: i64,
+}
+
+impl CostateTrainer {
+    /// `params` are `[l0.weight, l0.bias, l1.weight, l1.bias, out.weight, out.bias]`; `x_norm`
+    /// is `[rows, features]` and the targets `[rows, grid]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        x_norm: &Tensor,
+        y_psi_norm: &Tensor,
+        y_hold: &Tensor,
+        params: [&Tensor; 6],
+        exp_avg: [&Tensor; 6],
+        exp_avg_sq: [&Tensor; 6],
+        steps_per_round: i64,
+        batch: i64,
+        adam: AdamW,
+    ) -> Self {
+        let mut raw = std::ptr::null_mut();
+        let status = unsafe {
+            fk_costate_trainer_new_cpp(
+                x_norm.as_ptr(),
+                y_psi_norm.as_ptr(),
+                y_hold.as_ptr(),
+                params[0].as_ptr(),
+                params[1].as_ptr(),
+                params[2].as_ptr(),
+                params[3].as_ptr(),
+                params[4].as_ptr(),
+                params[5].as_ptr(),
+                exp_avg[0].as_ptr(),
+                exp_avg_sq[0].as_ptr(),
+                exp_avg[1].as_ptr(),
+                exp_avg_sq[1].as_ptr(),
+                exp_avg[2].as_ptr(),
+                exp_avg_sq[2].as_ptr(),
+                exp_avg[3].as_ptr(),
+                exp_avg_sq[3].as_ptr(),
+                exp_avg[4].as_ptr(),
+                exp_avg_sq[4].as_ptr(),
+                exp_avg[5].as_ptr(),
+                exp_avg_sq[5].as_ptr(),
+                steps_per_round,
+                batch,
+                adam.lr,
+                adam.beta1,
+                adam.beta2,
+                adam.eps,
+                adam.wd,
+                &mut raw,
+            )
+        };
+        assert_eq!(status, 0, "fused CostateTrainer::new failed: {}", last_error());
+        Self {
+            raw: std::ptr::NonNull::new(raw).expect("CostateTrainer::new returned null"),
+            steps_per_round,
+            batch,
+        }
+    }
+
+    /// The `[steps_per_round, batch]` shape every round's indices must have.
+    pub fn index_shape(&self) -> [i64; 2] {
+        [self.steps_per_round, self.batch]
+    }
+
+    /// Runs one round: step `s` trains on rows `idx[s]` (int64, on the trainer's device), with
+    /// Adam's step counter starting at `adam_step_start`. Returns the final step's MSE.
+    pub fn round(&mut self, idx: &Tensor, adam_step_start: i64) -> f64 {
+        let mut final_loss = 0.0f64;
+        let status = unsafe {
+            fk_costate_trainer_round_cpp(
+                self.raw.as_ptr(),
+                idx.as_ptr(),
+                adam_step_start,
+                &mut final_loss,
+            )
+        };
+        assert_eq!(status, 0, "fused CostateTrainer::round failed: {}", last_error());
+        final_loss
+    }
+}
+
+impl Drop for CostateTrainer {
+    fn drop(&mut self) {
+        unsafe { fk_costate_trainer_free_cpp(self.raw.as_ptr()) };
+    }
+}
+
+/// Persistent in-graph CostateNet Bellman + MLP trainer: computes target-network Bellman targets
+/// ONLY for the `steps_per_round * batch` sampled rows of each round (11-19x fewer rows than the
+/// full panel, constant in panel length `T`), fused into the SAME persistent CUDA graph as the
+/// `steps_per_round` AdamW updates.
+///
+/// The target forward runs before any step updates `params`, so it reads `params` directly with
+/// zero `vs_tgt` copy, zero eager launches per round, and optional host sync (`sync_loss`).
+pub struct CostateBellmanTrainer {
+    raw: std::ptr::NonNull<std::ffi::c_void>,
+    steps_per_round: i64,
+    batch: i64,
+}
+
+impl CostateBellmanTrainer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        x_cur_norm: &Tensor,
+        x_nxt_norm: &Tensor,
+        sigma_next: &Tensor,
+        shadow_long: &Tensor,
+        shadow_short: &Tensor,
+        drift: &Tensor,
+        next_ok: &Tensor,
+        c1: &Tensor,
+        c32: &Tensor,
+        reward: &Tensor,
+        kappa: &Tensor,
+        borrow: &Tensor,
+        sigma_cur: &Tensor,
+        w_cap: &Tensor,
+        params: [&Tensor; 6],
+        exp_avg: [&Tensor; 6],
+        exp_avg_sq: [&Tensor; 6],
+        grid: i64,
+        w_max: f64,
+        psi_unit: f64,
+        steps_per_round: i64,
+        batch: i64,
+        adam: AdamW,
+    ) -> Self {
+        let mut raw = std::ptr::null_mut();
+        let status = unsafe {
+            fk_costate_bellman_trainer_new_cpp(
+                x_cur_norm.as_ptr(),
+                x_nxt_norm.as_ptr(),
+                sigma_next.as_ptr(),
+                shadow_long.as_ptr(),
+                shadow_short.as_ptr(),
+                drift.as_ptr(),
+                next_ok.as_ptr(),
+                c1.as_ptr(),
+                c32.as_ptr(),
+                reward.as_ptr(),
+                kappa.as_ptr(),
+                borrow.as_ptr(),
+                sigma_cur.as_ptr(),
+                w_cap.as_ptr(),
+                params[0].as_ptr(),
+                params[1].as_ptr(),
+                params[2].as_ptr(),
+                params[3].as_ptr(),
+                params[4].as_ptr(),
+                params[5].as_ptr(),
+                exp_avg[0].as_ptr(),
+                exp_avg_sq[0].as_ptr(),
+                exp_avg[1].as_ptr(),
+                exp_avg_sq[1].as_ptr(),
+                exp_avg[2].as_ptr(),
+                exp_avg_sq[2].as_ptr(),
+                exp_avg[3].as_ptr(),
+                exp_avg_sq[3].as_ptr(),
+                exp_avg[4].as_ptr(),
+                exp_avg_sq[4].as_ptr(),
+                exp_avg[5].as_ptr(),
+                exp_avg_sq[5].as_ptr(),
+                grid,
+                w_max,
+                psi_unit,
+                steps_per_round,
+                batch,
+                adam.lr,
+                adam.beta1,
+                adam.beta2,
+                adam.eps,
+                adam.wd,
+                &mut raw,
+            )
+        };
+        assert_eq!(status, 0, "fused CostateBellmanTrainer::new failed: {}", last_error());
+        Self {
+            raw: std::ptr::NonNull::new(raw).expect("CostateBellmanTrainer::new returned null"),
+            steps_per_round,
+            batch,
+        }
+    }
+
+    /// The `[steps_per_round, batch]` shape every round's indices must have.
+    pub fn index_shape(&self) -> [i64; 2] {
+        [self.steps_per_round, self.batch]
+    }
+
+    /// Runs one full Bellman + SGD round on `idx` (`[steps_per_round, batch]` int64 on device).
+    /// When `sync_loss` is false, returns `None` without synchronizing the host to the GPU.
+    pub fn round(&mut self, idx: &Tensor, adam_step_start: i64, sync_loss: bool) -> Option<f64> {
+        let mut final_loss = 0.0f64;
+        let status = unsafe {
+            fk_costate_bellman_trainer_round_cpp(
+                self.raw.as_ptr(),
+                idx.as_ptr(),
+                adam_step_start,
+                i64::from(sync_loss),
+                &mut final_loss,
+            )
+        };
+        assert_eq!(status, 0, "fused CostateBellmanTrainer::round failed: {}", last_error());
+        sync_loss.then_some(final_loss)
+    }
+}
+
+impl Drop for CostateBellmanTrainer {
+    fn drop(&mut self) {
+        unsafe { fk_costate_bellman_trainer_free_cpp(self.raw.as_ptr()) };
+    }
+}
+
+/// Persistent in-graph Residual Continuation Costate Bellman + MLP trainer:
+/// learns ONLY the smooth bounded continuation `C_tilde(x, w)` (`out_dim = grid`, no `D` head),
+/// reconstructing tomorrow's exact analytical `r_nxt - kap_nxt * w + bor_nxt * 1[w<0]` inside
+/// the Bellman kernel with exact sharp borrow kink and O(1) cost-scale normalization.
+pub struct ResCostateBellmanTrainer {
+    raw: std::ptr::NonNull<std::ffi::c_void>,
+    steps_per_round: i64,
+    batch: i64,
+}
+
+impl ResCostateBellmanTrainer {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        x_cur_norm: &Tensor,
+        x_nxt_norm: &Tensor,
+        r_nxt: &Tensor,
+        kap_nxt: &Tensor,
+        bor_nxt: &Tensor,
+        scale_nxt: &Tensor,
+        drift: &Tensor,
+        next_ok: &Tensor,
+        c1_nxt: &Tensor,
+        c32_nxt: &Tensor,
+        scale_cur: &Tensor,
+        w_cap: &Tensor,
+        params: [&Tensor; 6],
+        exp_avg: [&Tensor; 6],
+        exp_avg_sq: [&Tensor; 6],
+        grid: i64,
+        w_max: f64,
+        steps_per_round: i64,
+        batch: i64,
+        adam: AdamW,
+    ) -> Self {
+        let mut raw = std::ptr::null_mut();
+        let status = unsafe {
+            fk_res_costate_bellman_trainer_new_cpp(
+                x_cur_norm.as_ptr(),
+                x_nxt_norm.as_ptr(),
+                r_nxt.as_ptr(),
+                kap_nxt.as_ptr(),
+                bor_nxt.as_ptr(),
+                scale_nxt.as_ptr(),
+                drift.as_ptr(),
+                next_ok.as_ptr(),
+                c1_nxt.as_ptr(),
+                c32_nxt.as_ptr(),
+                scale_cur.as_ptr(),
+                w_cap.as_ptr(),
+                params[0].as_ptr(),
+                params[1].as_ptr(),
+                params[2].as_ptr(),
+                params[3].as_ptr(),
+                params[4].as_ptr(),
+                params[5].as_ptr(),
+                exp_avg[0].as_ptr(),
+                exp_avg_sq[0].as_ptr(),
+                exp_avg[1].as_ptr(),
+                exp_avg_sq[1].as_ptr(),
+                exp_avg[2].as_ptr(),
+                exp_avg_sq[2].as_ptr(),
+                exp_avg[3].as_ptr(),
+                exp_avg_sq[3].as_ptr(),
+                exp_avg[4].as_ptr(),
+                exp_avg_sq[4].as_ptr(),
+                exp_avg[5].as_ptr(),
+                exp_avg_sq[5].as_ptr(),
+                grid,
+                w_max,
+                steps_per_round,
+                batch,
+                adam.lr,
+                adam.beta1,
+                adam.beta2,
+                adam.eps,
+                adam.wd,
+                &mut raw,
+            )
+        };
+        assert_eq!(status, 0, "fused ResCostateBellmanTrainer::new failed: {}", last_error());
+        Self {
+            raw: std::ptr::NonNull::new(raw).expect("ResCostateBellmanTrainer::new returned null"),
+            steps_per_round,
+            batch,
+        }
+    }
+
+    pub fn index_shape(&self) -> [i64; 2] {
+        [self.steps_per_round, self.batch]
+    }
+
+    pub fn round(&mut self, idx: &Tensor, adam_step_start: i64, sync_loss: bool) -> Option<f64> {
+        let mut final_loss = 0.0f64;
+        let status = unsafe {
+            fk_res_costate_bellman_trainer_round_cpp(
+                self.raw.as_ptr(),
+                idx.as_ptr(),
+                adam_step_start,
+                i64::from(sync_loss),
+                &mut final_loss,
+            )
+        };
+        assert_eq!(status, 0, "fused ResCostateBellmanTrainer::round failed: {}", last_error());
+        sync_loss.then_some(final_loss)
+    }
+}
+
+impl Drop for ResCostateBellmanTrainer {
+    fn drop(&mut self) {
+        unsafe { fk_res_costate_bellman_trainer_free_cpp(self.raw.as_ptr()) };
+    }
+}
+
+/// Parallel GPU Optimal-Stopping Costate Policy Iteration (OS-CPI) target computation.
+///
+/// Given frozen target policy smooth costate `bar_psi_cont [T, N, G]` (full costate is
+/// `bar_psi_cont(u) + bor * 1[u < 0]`) and daily panel tensors `[T, N]`, returns
+/// `(y_ret, y_kcont, d_hold)` each `[T, N, G]` on CUDA in a single fused `O(T)` backward scan
+/// per stock (`1` CUDA block per stock, exact drift interpolation, exact `3/2`-impact bisection,
+/// exact borrow kink, exact above-cap cuts, exact universe exits).
+#[allow(clippy::too_many_arguments)]
+pub fn os_costate_targets(
+    bar_psi_cont: &Tensor,
+    ret_res: &Tensor,
+    kap: &Tensor,
+    bor: &Tensor,
+    drift: &Tensor,
+    c1: &Tensor,
+    c32: &Tensor,
+    elig: &Tensor,
+    w_max: f64,
+    w_cap: f64,
+    beta: f64,
+) -> (Tensor, Tensor, Tensor) {
+    let mut outputs = [std::ptr::null_mut::<C_tensor>(); 3];
+    let status = unsafe {
+        fk_os_costate_targets_tensors(
+            bar_psi_cont.as_ptr(),
+            ret_res.as_ptr(),
+            kap.as_ptr(),
+            bor.as_ptr(),
+            drift.as_ptr(),
+            c1.as_ptr(),
+            c32.as_ptr(),
+            elig.as_ptr(),
+            w_max,
+            w_cap,
+            beta,
+            outputs.as_mut_ptr(),
+        )
+    };
+    assert_eq!(status, 0, "fused os_costate_targets failed: {}", last_error());
+    (
+        finish(outputs[0], "os_costate_targets y_ret"),
+        finish(outputs[1], "os_costate_targets y_kcont"),
+        finish(outputs[2], "os_costate_targets d_hold"),
+    )
 }
 
 /// The composed-ATen forms the kernels replace, kept as the numerical reference and as the
@@ -2815,5 +3445,633 @@ mod tests {
                 "malformed buffer {malformed} reached a kernel launch"
             );
         }
+    }
+
+    #[test]
+    fn costate_bellman_target_matches_eager_reference() {
+        let Some(claim) = cuda() else { return };
+        let dev = *claim;
+        tch::manual_seed(42);
+        const GRID: i64 = 121;
+        const W_MAX: f64 = 0.03;
+        const PSI_UNIT: f64 = 0.1;
+        const CAP: f64 = 0.02;
+        const B: i64 = 256;
+        let step = 2.0 * W_MAX / (GRID - 1) as f64;
+        let w_grid = Tensor::from_slice(
+            &(0..GRID).map(|k| (-W_MAX + k as f64 * step) as f32).collect::<Vec<_>>(),
+        )
+        .to_device(dev)
+        .unsqueeze(0);
+
+        // Build strictly decreasing psi1 and positive hold1 like CostateNet::forward.
+        let raw = Tensor::randn([B, 2 * GRID], (Kind::Float, dev));
+        let level = raw.narrow(1, 0, 1);
+        let dec = (raw.narrow(1, 1, GRID - 1) - 2.0).softplus();
+        let cum = Tensor::cat(&[dec.zeros_like().narrow(1, 0, 1), dec.cumsum(1, Kind::Float)], 1);
+        let sigma = Tensor::rand([B], (Kind::Float, dev)) * 0.04 + 0.005;
+        let psi1 = (level + cum.narrow(1, GRID / 2, 1) - &cum) * sigma.unsqueeze(1) * PSI_UNIT;
+        let hold1 = 1.0 + raw.narrow(1, GRID, GRID).softplus() * 10.0;
+
+        let drift = Tensor::rand([B], (Kind::Float, dev)) * 0.2 + 0.9;
+        let next_ok = Tensor::rand([B], (Kind::Float, dev)).gt(0.15);
+        let c1 = Tensor::rand([B], (Kind::Float, dev)) * 1e-3 + 1e-4;
+        let c32 = Tensor::rand([B], (Kind::Float, dev)) * 0.02;
+        let reward = Tensor::randn([B], (Kind::Float, dev)) * 5e-4;
+        let kappa = Tensor::rand([B], (Kind::Float, dev)) * 0.05 + 1e-3;
+        let borrow = Tensor::rand([B], (Kind::Float, dev)) * 1e-4;
+
+        let interp_ref = |vals: &Tensor, w: &Tensor| -> Tensor {
+            let pos = ((w + W_MAX) / step).clamp(0.0, (GRID - 1) as f64);
+            let lo = pos.floor().clamp(0.0, (GRID - 2) as f64);
+            let frac = &pos - &lo;
+            let lo = lo.to_kind(Kind::Int64);
+            let hi = &lo + 1;
+            let v_lo = vals.gather(1, &lo, false);
+            let v_hi = vals.gather(1, &hi, false);
+            &v_lo + (&v_hi - &v_lo) * frac
+        };
+
+        let (ref_psi, ref_hold) = tch::no_grad(|| {
+            let g = drift.unsqueeze(1);
+            let wg = &w_grid * &g;
+            let psi_at = interp_ref(&psi1, &wg);
+            let hold_at = interp_ref(&hold1, &wg);
+            let c1_u = c1.unsqueeze(1);
+            let c32_u = c32.unsqueeze(1);
+            let ok = next_ok.unsqueeze(1);
+            let start = wg.clamp(-CAP, CAP);
+            let marginal = |side: f64| -> Tensor {
+                let mut lo = start.shallow_clone();
+                let mut hi = start.full_like(side * CAP);
+                for _ in 0..24 {
+                    let mid: Tensor = (&lo + &hi) * 0.5;
+                    let cost = &c1_u + (&mid - &wg).abs().sqrt() * &c32_u * 1.5;
+                    let ge_ok = (interp_ref(&psi1, &mid) * side - cost).ge(0.0);
+                    lo = mid.where_self(&ge_ok, &lo);
+                    hi = hi.where_self(&ge_ok, &mid);
+                }
+                (&c1_u + (&lo - &wg).abs().sqrt() * &c32_u * 1.5) * side
+            };
+            let (buy, sell) = (marginal(1.0), marginal(-1.0));
+            let inside = buy.where_self(
+                &psi_at.gt_tensor(&c1_u),
+                &sell.where_self(&psi_at.lt_tensor(&(-&c1_u)), &psi_at),
+            );
+            let vp = sell.where_self(&wg.gt(CAP), &buy.where_self(&wg.lt(-CAP), &inside));
+            let cont = vp * &g;
+            let exit = -(&c1_u + wg.abs().sqrt() * &c32_u * 1.5) * &g * w_grid.sign();
+            let cont = cont.where_self(&ok, &exit);
+            let short = w_grid.lt(0.0).to_kind(Kind::Float);
+            let y_psi = reward.unsqueeze(1) - kappa.unsqueeze(1) * &w_grid
+                + borrow.unsqueeze(1) * &short
+                + cont;
+            let y_psi_norm = y_psi / (sigma.unsqueeze(1) * PSI_UNIT);
+            let in_band = psi_at.abs().lt_tensor(&c1_u).logical_and(&ok).to_kind(Kind::Float);
+            let y_hold = 1.0 + &g * in_band * hold_at;
+            (y_psi_norm, y_hold)
+        });
+
+        let (fused_psi, fused_hold) = costate_bellman_target(
+            &psi1, &hold1, &drift, &next_ok, &c1, &c32, &reward, &kappa, &borrow, &sigma,
+            W_MAX, PSI_UNIT, CAP, true,
+        );
+        let diff_psi = max_absolute(&ref_psi, &fused_psi);
+        let diff_hold = max_absolute(&ref_hold, &fused_hold);
+        assert!(diff_psi < 1e-4, "bellman y_psi max diff {diff_psi}");
+        assert!(diff_hold < 1e-4, "bellman y_hold max diff {diff_hold}");
+    }
+
+    /// A head trains for 300 rounds and a job trains hundreds of heads. Neither may grow
+    /// device memory: capturing a fresh graph per round grew it by ~47 MiB a round, and jobs
+    /// 43413/43414 ran out at 25 GiB.
+    #[test]
+    fn costate_trainer_holds_device_memory_flat_across_rounds_and_trainers() {
+        let Some(claim) = cuda() else { return };
+        let dev = *claim;
+        const GRID: i64 = 121;
+        const N_FEAT: i64 = 48;
+        const HIDDEN: i64 = 128;
+        const M: i64 = 100_000;
+        const BATCH: i64 = 2048;
+        const STEPS: i64 = 25;
+        let reserved_mib = || cuda_settled_memory_mib(0).1;
+        tch::manual_seed(7);
+        let x_norm = Tensor::randn([M, N_FEAT], (Kind::Float, dev));
+        let y_psi_norm = Tensor::randn([M, GRID], (Kind::Float, dev)) * 0.5;
+        let y_hold = Tensor::rand([M, GRID], (Kind::Float, dev)) * 15.0 + 1.0;
+        let shapes: [&[i64]; 6] =
+            [&[HIDDEN, N_FEAT], &[HIDDEN], &[HIDDEN, HIDDEN], &[HIDDEN], &[2 * GRID, HIDDEN], &[2 * GRID]];
+        let adam = AdamW { lr: 1e-3, beta1: 0.9, beta2: 0.999, eps: 1e-8, wd: 1e-4 };
+        // One head: fresh parameters, moments and trainer, trained for `rounds` rounds.
+        let head = |rounds: i64| {
+            let ps: Vec<Tensor> = shapes.iter().map(|s| Tensor::randn(*s, (Kind::Float, dev)) * 0.05).collect();
+            let ms: Vec<Tensor> = ps.iter().map(Tensor::zeros_like).collect();
+            let vs: Vec<Tensor> = ps.iter().map(Tensor::zeros_like).collect();
+            let mut trainer = CostateTrainer::new(
+                &x_norm, &y_psi_norm, &y_hold,
+                [&ps[0], &ps[1], &ps[2], &ps[3], &ps[4], &ps[5]],
+                [&ms[0], &ms[1], &ms[2], &ms[3], &ms[4], &ms[5]],
+                [&vs[0], &vs[1], &vs[2], &vs[3], &vs[4], &vs[5]],
+                STEPS, BATCH, adam,
+            );
+            let mut loss = 0.0;
+            for r in 0..rounds {
+                let idx = Tensor::randint(M, trainer.index_shape(), (Kind::Int64, dev));
+                loss = trainer.round(&idx, 1 + r * STEPS);
+            }
+            loss
+        };
+        head(2);
+        let warm = reserved_mib();
+        let loss = head(300);
+        assert!(loss.is_finite());
+        let after_long_head = reserved_mib();
+        for _ in 0..40 {
+            head(3);
+        }
+        let after_many_heads = reserved_mib();
+        eprintln!("reserved MiB: warm {warm:.0}, after a 300-round head {after_long_head:.0}, after 40 more heads {after_many_heads:.0}");
+        assert!(
+            after_long_head - warm < 8.0 && after_many_heads - warm < 8.0,
+            "device memory grows: {warm:.0} MiB warm, {after_long_head:.0} after 300 rounds, {after_many_heads:.0} after 40 more heads"
+        );
+    }
+
+    #[test]
+    fn costate_trainer_matches_eager_adamw_across_replayed_rounds() {
+        use tch::nn::{self, Module, OptimizerConfig};
+        let Some(claim) = cuda() else { return };
+        let dev = *claim;
+        const GRID: i64 = 121;
+        const N_FEAT: i64 = 48;
+        const HIDDEN: i64 = 128;
+        const M: i64 = 512;
+        const BATCH: i64 = 64;
+        const STEPS: i64 = 12;
+
+        tch::manual_seed(123);
+        let x_norm = Tensor::randn([M, N_FEAT], (Kind::Float, dev));
+        let y_psi_norm = Tensor::randn([M, GRID], (Kind::Float, dev)) * 0.5;
+        let y_hold = Tensor::rand([M, GRID], (Kind::Float, dev)) * 15.0 + 1.0;
+        let idx_all = Tensor::randint(M, [STEPS, BATCH], (Kind::Int64, dev));
+
+        let build = |vs: &nn::VarStore| {
+            let p = vs.root();
+            let cfg = nn::LinearConfig::default();
+            nn::seq()
+                .add(nn::linear(&p / "l0", N_FEAT, HIDDEN, cfg))
+                .add_fn(|x| x.gelu("none"))
+                .add(nn::linear(&p / "l1", HIDDEN, HIDDEN, cfg))
+                .add_fn(|x| x.gelu("none"))
+                .add(nn::linear(&p / "out", HIDDEN, 2 * GRID, cfg))
+        };
+
+        let vs_ref = nn::VarStore::new(dev);
+        let net_ref = build(&vs_ref);
+        let mut vs_fused = nn::VarStore::new(dev);
+        let _net_fused = build(&vs_fused);
+        vs_fused.copy(&vs_ref).unwrap();
+
+        let mut opt = nn::AdamW { wd: 1e-4, ..Default::default() }.build(&vs_ref, 1e-3).unwrap();
+        let mut last_ref_loss = 0.0f64;
+        for step in 0..STEPS {
+            let idx = idx_all.select(0, step);
+            let xb = x_norm.index_select(0, &idx);
+            let yp = y_psi_norm.index_select(0, &idx);
+            let yh = y_hold.index_select(0, &idx);
+            let out = net_ref.forward(&xb);
+            let level = out.narrow(1, 0, 1);
+            let dec = (out.narrow(1, 1, GRID - 1) - 2.0).softplus();
+            let cum = Tensor::cat(&[dec.zeros_like().narrow(1, 0, 1), dec.cumsum(1, Kind::Float)], 1);
+            let psi_norm = level + cum.narrow(1, GRID / 2, 1) - &cum;
+            let hold = 1.0 + out.narrow(1, GRID, GRID).softplus() * 10.0;
+            let loss = (&psi_norm - &yp).square().mean(Kind::Float)
+                + ((&hold - &yh) / 30.0).square().mean(Kind::Float);
+            last_ref_loss = loss.double_value(&[]);
+            opt.backward_step(&loss);
+        }
+
+        let vars = vs_fused.variables();
+        let names = ["l0.weight", "l0.bias", "l1.weight", "l1.bias", "out.weight", "out.bias"];
+        let ps: Vec<Tensor> = names.iter().map(|n| vars.get(*n).unwrap().shallow_clone()).collect();
+        let ms: Vec<Tensor> = ps.iter().map(|t| t.zeros_like()).collect();
+        let vs_sq: Vec<Tensor> = ps.iter().map(|t| t.zeros_like()).collect();
+        // Three rounds of four steps: the first captures, the next two replay the same graph
+        // with new indices and a continued Adam step count.
+        const PER_ROUND: i64 = 4;
+        let mut trainer = CostateTrainer::new(
+            &x_norm,
+            &y_psi_norm,
+            &y_hold,
+            [&ps[0], &ps[1], &ps[2], &ps[3], &ps[4], &ps[5]],
+            [&ms[0], &ms[1], &ms[2], &ms[3], &ms[4], &ms[5]],
+            [&vs_sq[0], &vs_sq[1], &vs_sq[2], &vs_sq[3], &vs_sq[4], &vs_sq[5]],
+            PER_ROUND,
+            BATCH,
+            AdamW { lr: 1e-3, beta1: 0.9, beta2: 0.999, eps: 1e-8, wd: 1e-4 },
+        );
+        let mut fused_loss = 0.0;
+        for r in 0..STEPS / PER_ROUND {
+            fused_loss = trainer.round(&idx_all.narrow(0, r * PER_ROUND, PER_ROUND), 1 + r * PER_ROUND);
+        }
+        assert!(
+            (last_ref_loss - fused_loss).abs() < 1e-4,
+            "final loss mismatch: ref={last_ref_loss} fused={fused_loss}"
+        );
+        let ref_vars = vs_ref.variables();
+        for name in names {
+            let d = max_absolute(ref_vars.get(name).unwrap(), vars.get(name).unwrap());
+            assert!(d < 1e-4, "param {name} max diff {d}");
+        }
+    }
+
+    #[test]
+    fn costate_bellman_trainer_matches_split_trainer_across_replayed_rounds() {
+        use tch::nn::{self, Module};
+        let Some(claim) = cuda() else { return };
+        let dev = *claim;
+        const GRID: i64 = 121;
+        const N_FEAT: i64 = 48;
+        const HIDDEN: i64 = 128;
+        const M: i64 = 1024;
+        const BATCH: i64 = 64;
+        const STEPS: i64 = 5;
+        const ROUNDS: i64 = 4;
+        const W_MAX: f64 = 0.03;
+        const PSI_UNIT: f64 = 0.1;
+        const CAP: f64 = 0.02;
+
+        tch::manual_seed(321);
+        let x_cur = Tensor::randn([M, N_FEAT], (Kind::Float, dev));
+        let x_nxt = Tensor::randn([M, N_FEAT], (Kind::Float, dev));
+        let sigma_next = Tensor::rand([M], (Kind::Float, dev)) * 0.04 + 0.005;
+        let shadow_long = Tensor::randn([M], (Kind::Float, dev)) * 3e-4;
+        let shadow_short = Tensor::randn([M], (Kind::Float, dev)) * 3e-4;
+        let drift = Tensor::rand([M], (Kind::Float, dev)) * 0.2 + 0.9;
+        let next_ok = Tensor::rand([M], (Kind::Float, dev)).gt(0.15);
+        let c1 = Tensor::rand([M], (Kind::Float, dev)) * 1e-3 + 1e-4;
+        let c32 = Tensor::rand([M], (Kind::Float, dev)) * 0.02;
+        let reward = Tensor::randn([M], (Kind::Float, dev)) * 5e-4;
+        let kappa = Tensor::rand([M], (Kind::Float, dev)) * 0.05 + 1e-3;
+        let borrow = Tensor::rand([M], (Kind::Float, dev)) * 1e-4;
+        let sigma_cur = Tensor::rand([M], (Kind::Float, dev)) * 0.04 + 0.005;
+        let w_cap = Tensor::full([M], CAP, (Kind::Float, dev));
+        let w_grid = Tensor::from_slice(
+            &(0..GRID)
+                .map(|k| {
+                    if k == GRID / 2 {
+                        0.0f32
+                    } else {
+                        (-W_MAX + k as f64 * (2.0 * W_MAX / (GRID - 1) as f64)) as f32
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+        .to_device(dev)
+        .unsqueeze(0);
+        let w_ge_0 = w_grid.ge(0.0);
+
+        let build = |vs: &nn::VarStore| {
+            let p = vs.root();
+            let cfg = nn::LinearConfig::default();
+            nn::seq()
+                .add(nn::linear(&p / "l0", N_FEAT, HIDDEN, cfg))
+                .add_fn(|x| x.gelu("none"))
+                .add(nn::linear(&p / "l1", HIDDEN, HIDDEN, cfg))
+                .add_fn(|x| x.gelu("none"))
+                .add(nn::linear(&p / "out", HIDDEN, 2 * GRID, cfg))
+        };
+
+        let vs_a = nn::VarStore::new(dev);
+        let net_a = build(&vs_a);
+        let mut vs_b = nn::VarStore::new(dev);
+        let _net_b = build(&vs_b);
+        vs_b.copy(&vs_a).unwrap();
+
+        let names = ["l0.weight", "l0.bias", "l1.weight", "l1.bias", "out.weight", "out.bias"];
+        let vars_a = vs_a.variables();
+        let ps_a: Vec<Tensor> = names.iter().map(|n| vars_a.get(*n).unwrap().shallow_clone()).collect();
+        let ms_a: Vec<Tensor> = ps_a.iter().map(Tensor::zeros_like).collect();
+        let vs_sq_a: Vec<Tensor> = ps_a.iter().map(Tensor::zeros_like).collect();
+        let mut y_psi_a = Tensor::empty([M, GRID], (Kind::Float, dev));
+        let mut y_hold_a = Tensor::empty([M, GRID], (Kind::Float, dev));
+        let adam = AdamW { lr: 1e-3, beta1: 0.9, beta2: 0.999, eps: 1e-8, wd: 1e-4 };
+        let mut split = CostateTrainer::new(
+            &x_cur, &y_psi_a, &y_hold_a,
+            [&ps_a[0], &ps_a[1], &ps_a[2], &ps_a[3], &ps_a[4], &ps_a[5]],
+            [&ms_a[0], &ms_a[1], &ms_a[2], &ms_a[3], &ms_a[4], &ms_a[5]],
+            [&vs_sq_a[0], &vs_sq_a[1], &vs_sq_a[2], &vs_sq_a[3], &vs_sq_a[4], &vs_sq_a[5]],
+            STEPS, BATCH, adam,
+        );
+
+        let vars_b = vs_b.variables();
+        let ps_b: Vec<Tensor> = names.iter().map(|n| vars_b.get(*n).unwrap().shallow_clone()).collect();
+        let ms_b: Vec<Tensor> = ps_b.iter().map(Tensor::zeros_like).collect();
+        let vs_sq_b: Vec<Tensor> = ps_b.iter().map(Tensor::zeros_like).collect();
+        let mut fused = CostateBellmanTrainer::new(
+            &x_cur, &x_nxt, &sigma_next, &shadow_long, &shadow_short, &drift, &next_ok,
+            &c1, &c32, &reward, &kappa, &borrow, &sigma_cur, &w_cap,
+            [&ps_b[0], &ps_b[1], &ps_b[2], &ps_b[3], &ps_b[4], &ps_b[5]],
+            [&ms_b[0], &ms_b[1], &ms_b[2], &ms_b[3], &ms_b[4], &ms_b[5]],
+            [&vs_sq_b[0], &vs_sq_b[1], &vs_sq_b[2], &vs_sq_b[3], &vs_sq_b[4], &vs_sq_b[5]],
+            GRID, W_MAX, PSI_UNIT, STEPS, BATCH, adam,
+        );
+
+        let mut last_a = 0.0;
+        let mut last_b = 0.0;
+        for r in 0..ROUNDS {
+            let idx = Tensor::randint(M, [STEPS, BATCH], (Kind::Int64, dev));
+            tch::no_grad(|| {
+                let raw = net_a.forward(&x_nxt);
+                let level = raw.narrow(1, 0, 1);
+                let dec = (raw.narrow(1, 1, GRID - 1) - 2.0).softplus();
+                let cum = Tensor::cat(&[dec.zeros_like().narrow(1, 0, 1), dec.cumsum(1, Kind::Float)], 1);
+                let psi1 = (level + cum.narrow(1, GRID / 2, 1) - &cum) * sigma_next.unsqueeze(1) * PSI_UNIT;
+                let hold1: Tensor = raw.narrow(1, GRID, GRID).softplus() * 10.0 + 1.0;
+                let flow = shadow_long.unsqueeze(1).where_self(&w_ge_0, &shadow_short.unsqueeze(1));
+                let (yp, yh) = costate_bellman_target(
+                    &(&psi1 - flow).contiguous(), &hold1.contiguous(), &drift, &next_ok,
+                    &c1, &c32, &reward, &kappa, &borrow, &sigma_cur, W_MAX, PSI_UNIT, CAP, true,
+                );
+                let _ = y_psi_a.copy_(&yp);
+                let _ = y_hold_a.copy_(&yh);
+            });
+            last_a = split.round(&idx, 1 + r * STEPS);
+            let sync = r + 1 == ROUNDS;
+            if let Some(l) = fused.round(&idx, 1 + r * STEPS, sync) {
+                last_b = l;
+            }
+        }
+        assert!(
+            (last_a - last_b).abs() < 1e-4,
+            "bellman trainer loss mismatch: split={last_a} fused={last_b}"
+        );
+        for name in names {
+            let d = max_absolute(vars_a.get(name).unwrap(), vars_b.get(name).unwrap());
+            assert!(d < 1e-4, "bellman trainer param {name} max diff {d}");
+        }
+    }
+
+    #[test]
+    fn costate_bellman_trainer_holds_device_memory_flat_across_rounds_and_trainers() {
+        let Some(claim) = cuda() else { return };
+        let dev = *claim;
+        const GRID: i64 = 121;
+        const N_FEAT: i64 = 48;
+        const HIDDEN: i64 = 128;
+        const M: i64 = 100_000;
+        const BATCH: i64 = 2048;
+        const STEPS: i64 = 25;
+        let reserved_mib = || cuda_settled_memory_mib(0).1;
+        tch::manual_seed(9);
+        let x_cur = Tensor::randn([M, N_FEAT], (Kind::Float, dev));
+        let x_nxt = Tensor::randn([M, N_FEAT], (Kind::Float, dev));
+        let sigma_next = Tensor::rand([M], (Kind::Float, dev)) * 0.04 + 0.005;
+        let shadow_long = Tensor::zeros([M], (Kind::Float, dev));
+        let shadow_short = Tensor::zeros([M], (Kind::Float, dev));
+        let drift = Tensor::ones([M], (Kind::Float, dev));
+        let next_ok = Tensor::ones([M], (Kind::Uint8, dev));
+        let c1 = Tensor::full([M], 5e-4, (Kind::Float, dev));
+        let c32 = Tensor::full([M], 5e-3, (Kind::Float, dev));
+        let reward = Tensor::randn([M], (Kind::Float, dev)) * 5e-4;
+        let kappa = Tensor::full([M], 0.01, (Kind::Float, dev));
+        let borrow = Tensor::zeros([M], (Kind::Float, dev));
+        let sigma_cur = Tensor::rand([M], (Kind::Float, dev)) * 0.04 + 0.005;
+        let w_cap = Tensor::full([M], 0.02, (Kind::Float, dev));
+        let shapes: [&[i64]; 6] =
+            [&[HIDDEN, N_FEAT], &[HIDDEN], &[HIDDEN, HIDDEN], &[HIDDEN], &[2 * GRID, HIDDEN], &[2 * GRID]];
+        let adam = AdamW { lr: 1e-3, beta1: 0.9, beta2: 0.999, eps: 1e-8, wd: 1e-4 };
+        let head = |rounds: i64| {
+            let ps: Vec<Tensor> = shapes.iter().map(|s| Tensor::randn(*s, (Kind::Float, dev)) * 0.05).collect();
+            let ms: Vec<Tensor> = ps.iter().map(Tensor::zeros_like).collect();
+            let vs: Vec<Tensor> = ps.iter().map(Tensor::zeros_like).collect();
+            let mut trainer = CostateBellmanTrainer::new(
+                &x_cur, &x_nxt, &sigma_next, &shadow_long, &shadow_short, &drift, &next_ok,
+                &c1, &c32, &reward, &kappa, &borrow, &sigma_cur, &w_cap,
+                [&ps[0], &ps[1], &ps[2], &ps[3], &ps[4], &ps[5]],
+                [&ms[0], &ms[1], &ms[2], &ms[3], &ms[4], &ms[5]],
+                [&vs[0], &vs[1], &vs[2], &vs[3], &vs[4], &vs[5]],
+                GRID, 0.03, 0.1, STEPS, BATCH, adam,
+            );
+            let mut loss = 0.0;
+            for r in 0..rounds {
+                let idx = Tensor::randint(M, trainer.index_shape(), (Kind::Int64, dev));
+                if let Some(l) = trainer.round(&idx, 1 + r * STEPS, r + 1 == rounds) {
+                    loss = l;
+                }
+            }
+            loss
+        };
+        head(2);
+        let warm = reserved_mib();
+        let t0 = std::time::Instant::now();
+        let loss = head(300);
+        let dt_300 = t0.elapsed().as_secs_f64();
+        assert!(loss.is_finite());
+        let after_long_head = reserved_mib();
+        for _ in 0..30 {
+            head(3);
+        }
+        let after_many_heads = reserved_mib();
+        eprintln!(
+            "CostateBellmanTrainer 300-round head: {dt_300:.3}s | reserved MiB: warm {warm:.0}, after 300 rounds {after_long_head:.0}, after 30 more heads {after_many_heads:.0}"
+        );
+        assert!(
+            after_long_head - warm < 8.0 && after_many_heads - warm < 8.0,
+            "bellman trainer device memory grows: {warm:.0} MiB warm, {after_long_head:.0} after 300 rounds, {after_many_heads:.0} after 30 more heads"
+        );
+    }
+
+    #[test]
+    fn os_costate_targets_matches_cpu_reference() {
+        let _guard = CUDA_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+        if !tch::Cuda::is_available() {
+            return;
+        }
+        let dev = Device::Cuda(0);
+        let (t_days, n_stocks, grid) = (24usize, 7usize, 41usize);
+        let (w_max, w_cap, beta) = (0.03f64, 0.025f64, 0.985f64);
+        let mid = grid / 2;
+        let dw = 2.0 * w_max / (grid - 1) as f64;
+        let inv_step = 1.0 / dw;
+        let w_of = |k: usize| -> f64 { if k == mid { 0.0 } else { -w_max + k as f64 * dw } };
+
+        tch::manual_seed(909);
+        // Construct strictly decreasing bar_psi_cont [T, N, G]
+        let steps = (Tensor::randn([t_days as i64, n_stocks as i64, (grid - 1) as i64], (Kind::Float, Device::Cpu)) * 0.5 - 2.0)
+            .softplus() * 4e-4;
+        let p0 = Tensor::randn([t_days as i64, n_stocks as i64, 1], (Kind::Float, Device::Cpu)) * 8e-4;
+        let left = steps.narrow(2, 0, mid as i64).flip([2]).cumsum(2, Kind::Float).flip([2]);
+        let right = steps.narrow(2, mid as i64, mid as i64).cumsum(2, Kind::Float);
+        let bar_psi_cpu = Tensor::cat(&[&p0 + &left, p0.shallow_clone(), &p0 - &right], 2).contiguous();
+
+        let ret_cpu = (Tensor::randn([t_days as i64, n_stocks as i64], (Kind::Float, Device::Cpu)) * 0.02).contiguous();
+        let kap_cpu = (Tensor::rand([t_days as i64, n_stocks as i64], (Kind::Float, Device::Cpu)) * 0.01 + 0.002).contiguous();
+        let bor_cpu = (Tensor::rand([t_days as i64, n_stocks as i64], (Kind::Float, Device::Cpu)) * 1e-4).contiguous();
+        let drift_cpu = (Tensor::randn([t_days as i64, n_stocks as i64], (Kind::Float, Device::Cpu)) * 0.02 + 1.0).clamp(0.9, 1.12).contiguous();
+        let c1_cpu = (Tensor::rand([t_days as i64, n_stocks as i64], (Kind::Float, Device::Cpu)) * 5e-4 + 2e-4).contiguous();
+        let c32_cpu = (Tensor::rand([t_days as i64, n_stocks as i64], (Kind::Float, Device::Cpu)) * 0.015).contiguous();
+        let mut elig_v = vec![1u8; t_days * n_stocks];
+        elig_v[10 * n_stocks + 2] = 0; // mid-path universe exit!
+        elig_v[15 * n_stocks + 5] = 0;
+        let elig_cpu = Tensor::from_slice(&elig_v).reshape([t_days as i64, n_stocks as i64]);
+
+        let (yr_gpu, yk_gpu, dh_gpu) = os_costate_targets(
+            &bar_psi_cpu.to_device(dev),
+            &ret_cpu.to_device(dev),
+            &kap_cpu.to_device(dev),
+            &bor_cpu.to_device(dev),
+            &drift_cpu.to_device(dev),
+            &c1_cpu.to_device(dev),
+            &c32_cpu.to_device(dev),
+            &elig_cpu.to_device(dev),
+            w_max,
+            w_cap,
+            beta,
+        );
+
+        let bar_v: Vec<f32> = Vec::try_from(bar_psi_cpu.reshape([-1])).unwrap();
+        let ret_v: Vec<f32> = Vec::try_from(ret_cpu.reshape([-1])).unwrap();
+        let kap_v: Vec<f32> = Vec::try_from(kap_cpu.reshape([-1])).unwrap();
+        let bor_v: Vec<f32> = Vec::try_from(bor_cpu.reshape([-1])).unwrap();
+        let dr_v: Vec<f32> = Vec::try_from(drift_cpu.reshape([-1])).unwrap();
+        let c1_v: Vec<f32> = Vec::try_from(c1_cpu.reshape([-1])).unwrap();
+        let c32_v: Vec<f32> = Vec::try_from(c32_cpu.reshape([-1])).unwrap();
+
+        let interp_cpu = |arr: &[f64], ww: f64| -> f64 {
+            let pos = ((ww + w_max) * inv_step).clamp(0.0, (grid - 1) as f64);
+            let lo = (pos.floor() as usize).min(grid - 2);
+            let frac = pos - lo as f64;
+            arr[lo] + (arr[lo + 1] - arr[lo]) * frac
+        };
+
+        let mut yr_ref = vec![0.0f64; t_days * n_stocks * grid];
+        let mut yk_ref = vec![0.0f64; t_days * n_stocks * grid];
+        let mut dh_ref = vec![1.0f64; t_days * n_stocks * grid];
+
+        for j in 0..n_stocks {
+            for s in (0..t_days).rev() {
+                let idx = s * n_stocks + j;
+                let base = (s * n_stocks + j) * grid;
+                if elig_v[idx] == 0 {
+                    for k in 0..grid {
+                        yr_ref[base + k] = 0.0;
+                        yk_ref[base + k] = 0.0;
+                        dh_ref[base + k] = 1.0;
+                    }
+                    continue;
+                }
+                let r_s = f64::from(ret_v[idx]);
+                let g_s = f64::from(dr_v[idx]);
+                if s == t_days - 1 {
+                    let psi_s: Vec<f64> = (0..grid).map(|k| f64::from(bar_v[base + k])).collect();
+                    let bor_s = f64::from(bor_v[idx]);
+                    let c1_s = f64::from(c1_v[idx]);
+                    let c32_15 = 1.5 * f64::from(c32_v[idx]);
+                    let psi_at = |ww: f64, sz: bool| interp_cpu(&psi_s, ww) + if ww < 0.0 || (ww == 0.0 && sz) { bor_s } else { 0.0 };
+                    for k in 0..grid {
+                        let wg = w_of(k) * g_s;
+                        let mut dir = 0i32;
+                        let mut vp = 0.0;
+                        if wg > w_cap { dir = -1; }
+                        else if wg < -w_cap { dir = 1; }
+                        else if wg > 0.0 {
+                            let p = psi_at(wg, false);
+                            if p > c1_s { dir = 1; } else if p < -c1_s { dir = -1; } else { vp = p; }
+                        } else if wg < 0.0 {
+                            let p = psi_at(wg, true);
+                            if p > c1_s { dir = 1; } else if p < -c1_s { dir = -1; } else { vp = interp_cpu(&psi_s, wg); }
+                        } else {
+                            let (pp, pm) = (psi_at(0.0, false), psi_at(0.0, true));
+                            if pp > c1_s { dir = 1; } else if pm < -c1_s { dir = -1; } else { vp = interp_cpu(&psi_s, 0.0).clamp(-c1_s, c1_s); }
+                        }
+                        if dir != 0 {
+                            let side = dir as f64;
+                            let (mut lo, mut hi) = (wg.clamp(-w_cap, w_cap), side * w_cap);
+                            for _ in 0..24 {
+                                let m = 0.5 * (lo + hi);
+                                if psi_at(m, dir < 0) * side >= c1_s + (m - wg).abs().sqrt() * c32_15 { lo = m; } else { hi = m; }
+                            }
+                            vp = (c1_s + (lo - wg).abs().sqrt() * c32_15) * side;
+                        }
+                        yr_ref[base + k] = r_s;
+                        yk_ref[base + k] = beta * g_s * vp;
+                        dh_ref[base + k] = 1.0;
+                    }
+                } else {
+                    let idx_n = (s + 1) * n_stocks + j;
+                    let base_n = ((s + 1) * n_stocks + j) * grid;
+                    let c1_n = f64::from(c1_v[idx_n]);
+                    let c32_15 = 1.5 * f64::from(c32_v[idx_n]);
+                    if elig_v[idx_n] == 0 {
+                        for k in 0..grid {
+                            let wg = w_of(k) * g_s;
+                            let sw = if wg > 0.0 { 1.0 } else if wg < 0.0 { -1.0 } else { 0.0 };
+                            yr_ref[base + k] = r_s;
+                            yk_ref[base + k] = beta * g_s * (-(c1_n + wg.abs().sqrt() * c32_15) * sw);
+                            dh_ref[base + k] = 1.0;
+                        }
+                    } else {
+                        let psi_n: Vec<f64> = (0..grid).map(|k| f64::from(bar_v[base_n + k])).collect();
+                        let yr_n = &yr_ref[base_n..base_n + grid];
+                        let yk_n = &yk_ref[base_n..base_n + grid];
+                        let dh_n = &dh_ref[base_n..base_n + grid];
+                        let kap_n = f64::from(kap_v[idx_n]);
+                        let bor_n = f64::from(bor_v[idx_n]);
+                        let psi_at = |ww: f64, sz: bool| interp_cpu(&psi_n, ww) + if ww < 0.0 || (ww == 0.0 && sz) { bor_n } else { 0.0 };
+                        let mut yr_row = vec![0.0f64; grid];
+                        let mut yk_row = vec![0.0f64; grid];
+                        let mut dh_row = vec![1.0f64; grid];
+                        for k in 0..grid {
+                            let wg = w_of(k) * g_s;
+                            let mut dir = 0i32;
+                            if wg > w_cap { dir = -1; }
+                            else if wg < -w_cap { dir = 1; }
+                            else if wg > 0.0 {
+                                let p = psi_at(wg, false);
+                                if p > c1_n { dir = 1; } else if p < -c1_n { dir = -1; }
+                            } else if wg < 0.0 {
+                                let p = psi_at(wg, true);
+                                if p > c1_n { dir = 1; } else if p < -c1_n { dir = -1; }
+                            } else {
+                                let (pp, pm) = (psi_at(0.0, false), psi_at(0.0, true));
+                                if pp > c1_n { dir = 1; } else if pm < -c1_n { dir = -1; }
+                            }
+                            if dir == 0 {
+                                let imm_n = -kap_n * wg;
+                                yr_row[k] = r_s + beta * g_s * interp_cpu(yr_n, wg);
+                                yk_row[k] = beta * g_s * (imm_n + interp_cpu(yk_n, wg));
+                                dh_row[k] = 1.0 + beta * interp_cpu(dh_n, wg);
+                            } else {
+                                let side = dir as f64;
+                                let (mut lo, mut hi) = (wg.clamp(-w_cap, w_cap), side * w_cap);
+                                for _ in 0..24 {
+                                    let m = 0.5 * (lo + hi);
+                                    if psi_at(m, dir < 0) * side >= c1_n + (m - wg).abs().sqrt() * c32_15 { lo = m; } else { hi = m; }
+                                }
+                                let vt = (c1_n + (lo - wg).abs().sqrt() * c32_15) * side;
+                                yr_row[k] = r_s;
+                                yk_row[k] = beta * g_s * vt;
+                                dh_row[k] = 1.0;
+                            }
+                        }
+                        yr_ref[base..base + grid].copy_from_slice(&yr_row);
+                        yk_ref[base..base + grid].copy_from_slice(&yk_row);
+                        dh_ref[base..base + grid].copy_from_slice(&dh_row);
+                    }
+                }
+            }
+        }
+
+        let yr_g: Vec<f32> = Vec::try_from(yr_gpu.to_device(Device::Cpu).reshape([-1])).unwrap();
+        let yk_g: Vec<f32> = Vec::try_from(yk_gpu.to_device(Device::Cpu).reshape([-1])).unwrap();
+        let dh_g: Vec<f32> = Vec::try_from(dh_gpu.to_device(Device::Cpu).reshape([-1])).unwrap();
+        let max_yr = yr_g.iter().zip(&yr_ref).map(|(&a, &b)| (f64::from(a) - b).abs()).fold(0.0f64, f64::max);
+        let max_yk = yk_g.iter().zip(&yk_ref).map(|(&a, &b)| (f64::from(a) - b).abs()).fold(0.0f64, f64::max);
+        let max_dh = dh_g.iter().zip(&dh_ref).map(|(&a, &b)| (f64::from(a) - b).abs()).fold(0.0f64, f64::max);
+        assert!(max_yr < 1e-5, "os_costate_targets y_ret max diff {max_yr}");
+        assert!(max_yk < 1e-5, "os_costate_targets y_kcont max diff {max_yk}");
+        assert!(max_dh < 1e-4, "os_costate_targets d_hold max diff {max_dh}");
     }
 }

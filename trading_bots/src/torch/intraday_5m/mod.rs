@@ -2,10 +2,14 @@
 //! and Boyd–Gârleanu–Pedersen Multi-Period Convex MPC execution engine.
 
 pub mod backtest;
+pub mod bar_exec;
+pub mod costate;
+pub mod costate_learn;
 pub mod baselines;
 pub mod dataset;
 pub mod dense_axial;
 pub mod eval_truth;
+pub mod eval_truth_bar;
 pub mod mmap_store;
 pub mod model;
 pub mod mpc;
