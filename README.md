@@ -4,7 +4,7 @@ A Rust workspace for training and inspecting trading agents and price forecastin
 
 ## Setup
 
-The ML toolchain is pinned in `.pytorch-version`. Install it and check the environment before building:
+The ML toolchain is pinned in `.python-version` and `.pytorch-version` (base version; CUDA uses the `cu132` build, ROCm its matching `rocm` build). `setup-fa4.sh` builds the CUDA venv with [uv](https://docs.astral.sh/uv/), which supplies the pinned interpreter even when the system Python is newer. Install it and check the environment before building:
 
 ```bash
 ./setup-fa4.sh

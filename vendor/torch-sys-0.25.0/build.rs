@@ -275,20 +275,20 @@ impl SystemInfo {
                     rocm_lib_dir = Some(PathBuf::from(path));
                 }
             }
+            // One pin for every backend: the base version in `.pytorch-version`. The generated
+            // bindings target TORCH_VERSION but are exercised against the pinned release on both
+            // ROCm and CUDA, so the repository pin, not the crate constant, is authoritative.
+            if base_version != supported_torch {
+                anyhow::bail!(
+                    "this repository requires PyTorch {supported_torch} (any GPU build), got {full_version}; run ./setup-fa4.sh and use ./torch-env.sh cargo ..."
+                );
+            }
             if !hip_version.is_empty() && hip_version != "None" {
                 is_rocm = true;
-            } else {
-                version_check(&base_version)?;
-                if full_version != supported_torch {
-                    anyhow::bail!(
-                        "this repository requires PyTorch {supported_torch}, got {full_version}; run ./setup-fa4.sh and use ./torch-env.sh cargo ..."
-                    );
-                }
-                if cuda_version != "13.0" {
-                    anyhow::bail!(
-                        "this repository requires the CUDA 13.0 PyTorch build, got {cuda_version}; run ./setup-fa4.sh"
-                    );
-                }
+            } else if !cuda_version.starts_with("13.") {
+                anyhow::bail!(
+                    "this repository requires a CUDA 13.x PyTorch build, got {cuda_version}; run ./setup-fa4.sh"
+                );
             }
             match cxx11_abi {
                 Some(cxx11_abi) => cxx11_abi,

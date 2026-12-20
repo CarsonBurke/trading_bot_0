@@ -44,11 +44,12 @@ expected = sys.argv[1]
 is_rocm = bool(torch.version.hip)
 is_cuda = bool(torch.version.cuda) and not is_rocm
 
+base_version = torch.__version__.split("+")[0]
+if base_version != expected:
+    raise SystemExit(f"expected PyTorch {expected} (any GPU build), found {torch.__version__}")
 if is_cuda:
-    if torch.__version__ != expected:
-        raise SystemExit(f"expected CUDA torch {expected}, found {torch.__version__}")
-    if torch.version.cuda != "13.0":
-        raise SystemExit(f"expected CUDA build 13.0, found {torch.version.cuda}")
+    if not torch.version.cuda.startswith("13."):
+        raise SystemExit(f"expected a CUDA 13.x build, found {torch.version.cuda}")
     backend = "cuda"
 elif is_rocm:
     backend = "rocm"
