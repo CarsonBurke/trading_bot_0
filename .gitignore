@@ -22,3 +22,10 @@ benchmark_results/**/*-assets/report_cli*
 benchmark_results/**/*-assets/library-tests*
 benchmark_results/**/*-assets/jepa-tests*
 benchmark_results/**/*.submit.lock
+.worktrees/
+
+# Pinned copies of the release binary for queued jobs
+/trading_bot_0_*
+
+# Run outputs (per-day CSVs, job logs) referenced by docs; regenerate with the documented commands.
+/scratch/
